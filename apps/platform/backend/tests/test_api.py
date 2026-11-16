@@ -36,6 +36,154 @@ def test_match_actions(client, db_path):
     assert client.post(f"/api/matches/{match['id']}/rescore").status_code == 409  # no LLM
 
 
+def test_bulk_rescore_through_the_api(client, db_path, fake_llm):
+    from copilot import tasks
+    from copilot.scoring import Score
+
+    state = client.get("/api/matches/rescore").json()
+    assert state == {"llm": False, "resume": None, "has_background": False,
+                     "scored": 0, "outdated": 0, "rescoring": False, "selected": 0}
+    assert client.post("/api/matches/rescore", json={}).status_code == 409   # no LLM
+
+    # Two matches scored on an empty profile, the way a first fetch leaves them.
+    with db.session(db_path) as conn:
+        for ext in ("1", "2"):
+            match = repo.match_for_posting(conn, add_posting(conn, external_id=ext))
+            repo.set_score(conn, match["id"], 45, "no resume\nno resume", "m")
+        conn.execute("UPDATE matches SET scored_at = '2026-11-01T00:00:00+00:00'")
+    fake = fake_llm(parsed=Score(score=83, rationale="fits\ngap"))
+    r = client.post("/api/matches/rescore", json={})
+    assert r.status_code == 409 and "resume" in r.json()["detail"]
+    one = client.get("/api/matches").json()["matches"][0]
+    assert one["score_outdated"] is False, "nothing newer to compare against yet"
+    assert client.post(f"/api/matches/{one['id']}/rescore").status_code == 409
+
+    client.post("/api/settings/resumes", data={"label": "General"},
+                files={"file": ("cv.txt", b"Alex Rivera. Built ledgers.", "text/plain")})
+    state = client.get("/api/matches/rescore").json()
+    assert state == {"llm": True, "resume": "General", "has_background": True,
+                     "scored": 2, "outdated": 2, "rescoring": False, "selected": 0}
+    listed = client.get("/api/matches").json()["matches"]
+    assert [m["score_outdated"] for m in listed] == [True, True]
+    detail = client.get(f"/api/postings/{listed[0]['posting_id']}").json()
+    assert detail["match"]["score_outdated"] is True
+
+    assert client.post("/api/matches/rescore", json={"scope": "everything"}).status_code == 422
+    started = client.post("/api/matches/rescore", json={"scope": "outdated"}).json()
+    assert started["count"] == 2 and started["created"] is True
+    assert started["task"]["payload"] == {"rescore": "outdated"}
+    again = client.post("/api/matches/rescore", json={"scope": "all"}).json()
+    assert again["created"] is False and again["task"]["id"] == started["task"]["id"]
+    assert client.get("/api/matches/rescore").json()["rescoring"] is True
+
+    # Stop before it ran: nothing is scored, and it can be started again.
+    assert client.post("/api/matches/rescore/stop").json() == {"stopped": True}
+    assert client.post("/api/matches/rescore/stop").json() == {"stopped": False}
+    assert tasks.run_pending(db_path) == 0 and fake.calls == []
+    assert client.get("/api/matches/rescore").json()["rescoring"] is False
+
+    client.post("/api/matches/rescore", json={})
+    assert tasks.run_pending(db_path) == 1
+    state = client.get("/api/matches/rescore").json()
+    assert (state["scored"], state["outdated"], state["rescoring"]) == (2, 0, False)
+    listed = client.get("/api/matches").json()["matches"]
+    assert [(m["score"], m["score_outdated"]) for m in listed] == [(83, False), (83, False)]
+    assert "Built ledgers" in fake.calls[0]["system"][-1]["text"]
+    assert client.post("/api/matches/rescore", json={}).json() == {
+        "count": 0, "task": None, "created": False}
+
+
+def test_batch_approve_dismiss_and_restore(client, db_path):
+    with db.session(db_path) as conn:
+        def new(ext, **kw):
+            return repo.match_for_posting(conn, add_posting(conn, external_id=ext, **kw))["id"]
+
+        first, repost = new("1", requisition_id="REQ-9"), new("2", requisition_id="REQ-9")
+        b, c, snoozed, workday, closed = new("3"), new("4"), new("5"), new("6", ats_type="workday"), new("7")
+        repo.set_match_state(conn, snoozed, "snoozed", snoozed_until="2099-01-01")
+        conn.execute("UPDATE postings SET closed = 1 WHERE id = "
+                     "(SELECT posting_id FROM matches WHERE id = ?)", (closed,))
+
+    def run(action, ids):
+        r = client.post("/api/matches/batch", json={"action": action, "ids": ids})
+        assert r.status_code == 200, r.text
+        out = r.json()
+        return out["done"], {s["id"]: s["reason"] for s in out["skipped"]}
+
+    assert client.post("/api/matches/batch", json={"action": "approve", "ids": []}).status_code == 422
+    assert client.post("/api/matches/batch", json={"action": "launch", "ids": [first]}).status_code == 422
+
+    # Approve: the repost of the same requisition, a snoozed match, a closed
+    # posting and an unknown id are skipped with a reason; the rest go through.
+    done, why = run("approve", [first, repost, first, workday, snoozed, closed, 9999])
+    assert done == 2 and set(why) == {repost, snoozed, closed, 9999}
+    assert "same requisition" in why[repost] and "New" in why[snoozed]
+    assert "closed" in why[closed] and "no longer exists" in why[9999]
+    queue = sorted(a["state"] for a in client.get("/api/applications?scope=queue").json())
+    assert queue == ["needs_manual", "waiting"], "Workday still goes to the manual queue"
+    skipped = client.post("/api/matches/batch", json={"action": "approve", "ids": [repost]}).json()["skipped"]
+    assert skipped[0]["title"] and skipped[0]["company"] == "Acme", "a skipped match is named"
+
+    # Dismiss only touches matches still in New: the approved one stays approved.
+    done, why = run("dismiss", [b, c, first])
+    assert done == 2 and set(why) == {first}
+
+    # Restore brings back dismissed and snoozed matches, and nothing else.
+    done, why = run("restore", [b, snoozed, first, repost])
+    assert done == 2 and set(why) == {first, repost}
+
+    with db.session(db_path) as conn:
+        states = {n: repo.get_match(conn, i)["state"] for n, i in
+                  {"first": first, "repost": repost, "b": b, "c": c, "snoozed": snoozed,
+                   "workday": workday, "closed": closed}.items()}
+        assert repo.get_match(conn, snoozed)["snoozed_until"] is None
+    assert states == {"first": "approved", "repost": "new", "b": "new", "c": "dismissed",
+                      "snoozed": "new", "workday": "approved", "closed": "new"}
+
+
+def test_bulk_dismiss_of_low_scores(client, db_path):
+    from copilot import scoring
+    from tests.conftest import add_resume
+
+    def scored(conn, ext, score, basis, **kw):
+        match = repo.match_for_posting(conn, add_posting(conn, external_id=ext, **kw))
+        if score is not None:
+            repo.set_score(conn, match["id"], score, "a\nb", "m", basis)
+        return match["id"]
+
+    with db.session(db_path) as conn:
+        add_resume(conn)
+        now = scoring.current_basis(conn)["basis"]
+        ids = {
+            "low": scored(conn, "1", 30, now), "edge": scored(conn, "2", 49, now),
+            "bar": scored(conn, "3", 50, now), "high": scored(conn, "4", 80, now),
+            "unscored": scored(conn, "5", None, now),
+            "stale": scored(conn, "6", 10, "an-earlier-resume"),
+            "snoozed": scored(conn, "7", 20, now), "closed": scored(conn, "8", 20, now),
+        }
+        repo.set_match_state(conn, ids["snoozed"], "snoozed", snoozed_until="2099-01-01")
+        conn.execute("UPDATE postings SET closed = 1 WHERE id = "
+                     "(SELECT posting_id FROM matches WHERE id = ?)", (ids["closed"],))
+
+    assert client.get("/api/matches").json()["low"] == {"below": 50, "count": 2, "held": 1}
+    assert client.post("/api/matches/dismiss-low", json={"below": 0}).status_code == 422
+    out = client.post("/api/matches/dismiss-low", json={}).json()
+    assert out == {"dismissed": 2, "held": 1, "below": 50}
+
+    with db.session(db_path) as conn:
+        states = {name: repo.get_match(conn, mid)["state"] for name, mid in ids.items()}
+    assert states == {"low": "dismissed", "edge": "dismissed", "bar": "new", "high": "new",
+                      "unscored": "new", "stale": "new", "snoozed": "snoozed", "closed": "new"}, \
+        "only current scores under the bar, and only matches still waiting in New"
+    listed = client.get("/api/matches").json()
+    assert listed["low"] == {"below": 50, "count": 0, "held": 1}
+    assert listed["counts"]["dismissed"] == 2
+    assert client.post("/api/matches/dismiss-low", json={}).json()["dismissed"] == 0
+    # A dismissed match can be moved back, and a different bar can be asked for.
+    client.post(f"/api/matches/{ids['low']}/restore")
+    assert client.post("/api/matches/dismiss-low", json={"below": 81}).json()["dismissed"] == 3
+
+
 def test_assisted_apply_flow_through_the_worker_protocol(client, db_path):
     seed_posting(db_path)
     client.put("/api/settings/profile", json={
@@ -50,7 +198,7 @@ def test_assisted_apply_flow_through_the_worker_protocol(client, db_path):
     assert app["state"] == "waiting" and app["resume_variant"] == "General"
 
     # Nothing is handed to the worker until the user launches the fill.
-    assert client.post("/api/worker/claim").json() == {"task": None}
+    assert client.post("/api/worker/claim").json() == {"task": None, "open_at_once": 10}
     assert client.post(f"/api/applications/{app['id']}/launch").json()["fill_task"]["state"] == "queued"
     task = client.post("/api/worker/claim").json()["task"]
     assert task["application_id"] == app["id"]
@@ -92,7 +240,7 @@ def test_assisted_apply_flow_through_the_worker_protocol(client, db_path):
     answer = next(a for a in detail["answers"] if a["field_key"] == "f2")
     assert answer["answer"] == "I like ledgers and payments." and answer["edited"]
     assert client.get("/api/settings/answers").json()[0]["answer"] == "I like ledgers and payments."
-    assert client.post("/api/worker/claim").json() == {"task": None}
+    assert client.post("/api/worker/claim").json() == {"task": None, "open_at_once": 10}
 
     # Tracking: status and notes.
     patched = client.patch(f"/api/applications/{app['id']}",

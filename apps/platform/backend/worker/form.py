@@ -12,6 +12,7 @@ from playwright.sync_api import Locator, Page
 
 PAGE_JS = Path(__file__).with_name("page.js").read_text()
 OPTION = '[role="option"], [class*="select__option"]'
+PASTE_OVER = 200     # longer text goes in at once, as a pasted paragraph would
 SUBMIT_TEXT = re.compile(r"\b(submit|apply|send application|finish|complete application)\b", re.I)
 
 
@@ -116,8 +117,9 @@ def _options(page: Page, loc: Locator) -> Locator:
     return page.locator(f":is({OPTION}):visible")
 
 
-def fill(page: Page, decision: dict, resume_path: Path | None) -> dict:
-    """Apply one planned value. Returns {'ok': bool, 'error': str}."""
+def fill(page: Page, decision: dict, resume_path: Path | None, key_ms: int = 0) -> dict:
+    """Apply one planned value. Returns {'ok': bool, 'error': str}. With
+    `key_ms`, text is typed key by key at that pace instead of set at once."""
     key, ftype, value = decision["key"], decision["field_type"], decision["value"]
     loc = field(page, key)
     try:
@@ -126,7 +128,7 @@ def fill(page: Page, decision: dict, resume_path: Path | None) -> dict:
                 return {"ok": False, "error": "resume file is not available to the worker"}
             loc.set_input_files(str(resume_path))
         elif ftype in ("text", "textarea", "email", "tel", "url", "number"):
-            loc.fill(str(value), timeout=4000)
+            _write(loc, str(value), key_ms)
         elif ftype == "select":
             loc.select_option(label=str(value), timeout=4000)
         elif ftype == "radio":
@@ -138,7 +140,7 @@ def fill(page: Page, decision: dict, resume_path: Path | None) -> dict:
                 if v:
                     _pick(page, key, v)
         elif ftype == "combobox":
-            _combobox(page, loc, str(value), bool(decision.get("options")))
+            _combobox(page, loc, str(value), bool(decision.get("options")), key_ms)
         else:
             return {"ok": False, "error": f"unsupported field type {ftype}"}
         return {"ok": True, "error": ""}
@@ -146,6 +148,30 @@ def fill(page: Page, decision: dict, resume_path: Path | None) -> dict:
         return {"ok": False, "error": str(e)}
     except PlaywrightError as e:
         return {"ok": False, "error": str(e).splitlines()[0][:200]}
+
+
+def _write(loc: Locator, text: str, key_ms: int) -> None:
+    """Put text in a field: at once, or typed at `key_ms` per key.
+
+    Typed text is real key presses, so anything with a line break goes in at
+    once: Enter in a text field can submit the form, and nothing here may.
+    Long text goes in at once too, the way a prepared answer is pasted."""
+    if not key_ms or len(text) > PASTE_OVER or "\n" in text or "\r" in text:
+        loc.fill(text, timeout=4000)
+        return
+    if loc.input_value(timeout=4000):
+        loc.fill("", timeout=4000)              # clear what is there
+    # The timeout covers the typing itself, so it grows with the text.
+    loc.press_sequentially(text, delay=key_ms, timeout=4000 + 2 * key_ms * len(text))
+    # Keys go to whatever holds the focus. If the page (or you) moved it, or
+    # a script ate characters, set the value outright. An input mask that
+    # only added punctuation, as phone fields do, is left as typed.
+    if _plain(loc.input_value(timeout=2000)) != _plain(text):
+        loc.fill(text, timeout=4000)
+
+
+def _plain(text: str) -> str:
+    return re.sub(r"[^0-9a-z]", "", text.lower())
 
 
 def _option(page: Page, key: str, value: str) -> Locator:
@@ -185,7 +211,8 @@ def _check(loc: Locator) -> None:
         raise PlaywrightError("could not tick this option")
 
 
-def _combobox(page: Page, loc: Locator, value: str, known_options: bool) -> None:
+def _combobox(page: Page, loc: Locator, value: str, known_options: bool,
+              key_ms: int = 0) -> None:
     """Custom dropdown: open, type to filter, click the matching option.
     Options are clicked, never confirmed with Enter (Enter can submit)."""
     attempts = [value] if known_options else [value, value.split(",")[0].strip()]
@@ -193,7 +220,8 @@ def _combobox(page: Page, loc: Locator, value: str, known_options: bool) -> None
         _open(page, loc)
         if loc.evaluate("el => el.tagName") == "INPUT":
             loc.fill("")
-            loc.type(attempt[:60], delay=15)
+            # Never a line break: typed, it is the Enter key.
+            loc.press_sequentially(" ".join(attempt.split())[:60], delay=max(15, key_ms))
         options = _options(page, loc)
         try:
             options.first.wait_for(state="visible", timeout=3500)

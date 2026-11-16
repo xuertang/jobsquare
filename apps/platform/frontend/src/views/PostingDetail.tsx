@@ -10,7 +10,7 @@ export default function PostingPage() {
   const { id } = useParams();
   const { hash } = useLocation();
   const navigate = useNavigate();
-  const act = useAct('posting', 'matches', 'status', 'applications');
+  const act = useAct('posting', 'matches', 'status', 'applications', 'rescore');
   const { data, error, isLoading } = useQuery({
     queryKey: ['posting', id], queryFn: () => api.get<PostingDetail>(`/postings/${id}`),
   });
@@ -63,6 +63,12 @@ export default function PostingPage() {
         {m?.rationale && <p className="pre">{m.rationale}</p>}
         {m && m.score === null && !m.score_error && <p className="dim">Not scored yet.</p>}
         {m?.score_error && <p className="bad-text">Scoring failed: {m.score_error}</p>}
+        {m?.resume_label && (
+          <p className="dim">Judged against your “{m.resume_label}” resume. Approving it sends that resume.</p>
+        )}
+        {m?.score_outdated && (
+          <p className="dim">This score was made before your current resume and preferences.</p>
+        )}
         {m && (m.score !== null || m.score_error) && (
           <div><Btn small kind="ghost" onAct={() => matchPost('rescore', undefined, 'Rescoring')}>Rescore</Btn></div>
         )}

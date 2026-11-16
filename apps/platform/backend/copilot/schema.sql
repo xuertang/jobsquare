@@ -36,6 +36,7 @@ CREATE TABLE IF NOT EXISTS postings (
   apply_url       TEXT NOT NULL DEFAULT '',
   ats_type        TEXT NOT NULL,
   posted_at       TEXT,
+  dup_of          INTEGER,                  -- the listing this one repeats; NULL for an original
   first_seen      TEXT NOT NULL,
   last_seen       TEXT NOT NULL,
   closed          INTEGER NOT NULL DEFAULT 0,
@@ -51,9 +52,12 @@ CREATE TABLE IF NOT EXISTS matches (
   rationale     TEXT,
   score_model   TEXT,
   scored_at     TEXT,
+  score_basis   TEXT,                       -- fingerprint of the resume and preferences scored against
+  resume_id     INTEGER,                    -- the resume this match is judged against; NULL = the default
   score_error   TEXT,
   state         TEXT NOT NULL DEFAULT 'new'
                   CHECK (state IN ('new','approved','dismissed','snoozed')),
+  note          TEXT NOT NULL DEFAULT '',   -- why the app, not you, moved it (handled before)
   snoozed_until TEXT,
   passes_filter INTEGER NOT NULL DEFAULT 1, -- 0 hides it; the cached score stays
   notified_at   TEXT,
@@ -182,3 +186,52 @@ CREATE TABLE IF NOT EXISTS tasks (
   result      TEXT
 );
 CREATE INDEX IF NOT EXISTS tasks_state ON tasks(state, kind, id);
+
+-- Gmail tracking. One row per email that was matched to an application; the
+-- subject and a short snippet are kept, never the body.
+CREATE TABLE IF NOT EXISTS mail_events (
+  id             INTEGER PRIMARY KEY,
+  gmail_id       TEXT NOT NULL UNIQUE,
+  thread_id      TEXT NOT NULL DEFAULT '',
+  application_id INTEGER NOT NULL REFERENCES applications(id) ON DELETE CASCADE,
+  kind           TEXT NOT NULL
+                   CHECK (kind IN ('confirmation','rejection','interview','assessment','offer','other')),
+  from_name      TEXT NOT NULL DEFAULT '',
+  from_email     TEXT NOT NULL DEFAULT '',
+  subject        TEXT NOT NULL DEFAULT '',
+  snippet        TEXT NOT NULL DEFAULT '',
+  reason         TEXT NOT NULL DEFAULT '',      -- why it got this label
+  source         TEXT NOT NULL DEFAULT 'rules', -- rules | claude
+  uncertain      INTEGER NOT NULL DEFAULT 0,    -- the company matched, the role did not
+  status_before  TEXT,                          -- set when this email changed the status
+  status_after   TEXT,
+  reverted       INTEGER NOT NULL DEFAULT 0,    -- the status change was undone by hand
+  received_at    TEXT NOT NULL,
+  created_at     TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS mail_events_app ON mail_events(application_id, received_at);
+
+-- Every message id the sync has already looked at, so each is read once.
+CREATE TABLE IF NOT EXISTS mail_seen (
+  gmail_id    TEXT PRIMARY KEY,
+  received_at TEXT NOT NULL,
+  seen_at     TEXT NOT NULL
+);
+
+-- Jobs handled before this app existed (imported from the job-ops pipeline),
+-- so a posting you already applied to is not offered again.
+CREATE TABLE IF NOT EXISTS applied_history (
+  id          INTEGER PRIMARY KEY,
+  source      TEXT NOT NULL DEFAULT 'job-ops',
+  company_key TEXT NOT NULL,                 -- normalized, as repo.company_key
+  title_key   TEXT NOT NULL,                 -- normalized title
+  title       TEXT NOT NULL DEFAULT '',
+  url         TEXT NOT NULL DEFAULT '',
+  url_key     TEXT NOT NULL,                 -- the url without scheme, query or /apply
+  job_ids     TEXT NOT NULL DEFAULT '',      -- ids found in the url, space separated
+  applied_on  TEXT,                          -- YYYY-MM-DD, as near as the source says
+  note        TEXT NOT NULL DEFAULT '',
+  created_at  TEXT NOT NULL,
+  UNIQUE (source, url_key)
+);
+CREATE INDEX IF NOT EXISTS applied_history_company ON applied_history(company_key);

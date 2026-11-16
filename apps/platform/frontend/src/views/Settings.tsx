@@ -2,14 +2,14 @@ import { useQuery } from '@tanstack/react-query';
 import { useRef, useState } from 'react';
 import { useSearchParams } from 'react-router-dom';
 import { api } from '../api';
-import type { BankEntry, Company, Criteria, Profile, Resume } from '../types';
-import { Btn, Chips, Empty, Field, PageHead, Pill, ago, useAct, useDraft, useToast } from '../ui';
+import type { BankEntry, Company, Criteria, GmailState, Profile, Resume } from '../types';
+import { Btn, Chips, Copy, Empty, Field, PageHead, Pill, ago, useAct, useDraft, useToast } from '../ui';
 import { ImportContacts } from './Outreach';
 
 const TABS: [string, string][] = [
   ['criteria', 'Search criteria'], ['profile', 'Profile'], ['resumes', 'Resumes'],
-  ['answers', 'Answer bank'], ['companies', 'Companies'], ['app', 'Schedule and limits'],
-  ['data', 'Import and export'],
+  ['answers', 'Answer bank'], ['companies', 'Companies'], ['gmail', 'Gmail'],
+  ['app', 'Schedule and limits'], ['data', 'Import and export'],
 ];
 
 export default function Settings() {
@@ -29,6 +29,7 @@ export default function Settings() {
       {tab === 'resumes' && <ResumesTab />}
       {tab === 'answers' && <BankTab />}
       {tab === 'companies' && <CompaniesTab />}
+      {tab === 'gmail' && <GmailTab />}
       {tab === 'app' && <AppTab />}
       {tab === 'data' && <DataTab />}
     </>
@@ -234,7 +235,7 @@ function ResumesTab() {
         <h2 style={{ margin: 0 }}>Add a resume variant</h2>
         <div className="form-grid" style={{ alignItems: 'end' }}>
           <Field label="Label"><input value={label} onChange={(e) => setLabel(e.target.value)} placeholder="General, Backend, Payments…" /></Field>
-          <Field label="Use when the title mentions" hint="Comma separated. Blank for the default.">
+          <Field label="Use when the title mentions" hint="Comma separated whole words, like AI or payments. Blank for the default. New matches are scored against, and applications attach, the resume whose words the title mentions.">
             <input value={keywords} onChange={(e) => setKeywords(e.target.value)} placeholder="payments, fintech" />
           </Field>
           <Field label="File" hint="PDF, DOC, DOCX, TXT or MD. Uploaded to the form as is.">
@@ -456,6 +457,9 @@ const APP_FIELDS: [string, string, string][] = [
   ['char_cap_message', 'Message character limit', 'For people you are connected to.'],
   ['char_cap_connection_note', 'Connection note limit', 'For second-degree targets. LinkedIn caps these.'],
   ['daily_apply_cap', 'Applications per day', '0 means no cap. Blocks new fills once reached.'],
+  ['open_at_once', 'Forms open at once', 'How many forms the worker opens together, 1 to 30. The next batch opens when all of them are submitted or closed.'],
+  ['type_delay_ms', 'Typing speed (ms per key)', 'The worker types short answers key by key at this pace. 80 is a fast typist; 0 sets each field at once. Long answers always go in at once.'],
+  ['field_pause_ms', 'Pause between fields (ms)', 'How long the worker waits after each field it fills, 0 to 5000.'],
 ];
 
 function AppTab() {
@@ -484,7 +488,169 @@ function AppTab() {
   );
 }
 
+// ------------------------------------------------------------------ gmail ---
+function GmailTab() {
+  const [params, setParams] = useSearchParams();
+  const { data: g } = useQuery({
+    queryKey: ['gmail'],
+    queryFn: () => api.get<GmailState>('/gmail'),
+    refetchInterval: (q) => (q.state.data?.syncing ? 3000 : false),
+  });
+  const act = useAct('gmail', 'applications', 'status');
+  const [editing, setEditing] = useState(false);
+  const [clientId, setClientId] = useState('');
+  const [secret, setSecret] = useState('');
+  if (!g) return <p className="dim">Loading…</p>;
+  const outcome = params.get('gmail');
+  const last = g.last_sync;
+  const result = last?.result;
+  return (
+    <div className="stack">
+      {outcome === 'connected' && (
+        <p className="notice bar">
+          <span>Gmail is connected. The first check of your mail is running now.</span>
+          <Btn small onClick={() => setParams({ tab: 'gmail' })}>Hide</Btn>
+        </p>
+      )}
+      {outcome === 'failed' && !g.error && !g.connected && <p className="notice warn">Gmail was not connected.</p>}
+      {g.error && <p className="notice warn">{g.error}</p>}
+
+      <section className="card stack">
+        <h2 style={{ margin: 0 }}>Track applications from Gmail</h2>
+        <p className="dim">
+          Read-only. The Copilot looks for mail that uses job-application words and names a company you
+          submitted an application to, labels it (confirmation, rejection, interview, assessment, offer) and
+          moves that application's status. It keeps the sender, subject and a short snippet of matched mail.
+          It cannot send, delete or change anything in your mailbox, and mail that matches no application is
+          not stored.
+        </p>
+        {g.connected ? (
+          <>
+            <p>Connected as <strong>{g.email}</strong>. Checked every 30 minutes.</p>
+            <p className="dim">
+              {g.syncing ? 'Checking your mail now…'
+                : !last ? 'No check has run yet.'
+                  : last.error ? `Last check ${ago(last.at)} failed: ${last.error}`
+                    : result?.skipped ? `Last check ${ago(last.at)}: ${result.skipped}`
+                      : `Last check ${ago(last.at)}: ${result?.checked ?? 0} new message${result?.checked === 1 ? '' : 's'} looked at, `
+                        + `${result?.matched ?? 0} matched, ${result?.status_changes ?? 0} status change${result?.status_changes === 1 ? '' : 's'}.`}
+              {' '}{g.events} email{g.events === 1 ? '' : 's'} recorded across {g.tracked} submitted application{g.tracked === 1 ? '' : 's'}.
+            </p>
+            <label className="row">
+              <input type="checkbox" checked={g.use_claude && g.llm} disabled={!g.llm}
+                     onChange={(e) => act(() => api.patch('/gmail', { use_claude: e.target.checked }))} />
+              <span>
+                Let Claude read matched emails to label them
+                <span className="dim">
+                  {g.llm ? ' (more accurate; off means keyword rules only, and no email text leaves this server)'
+                    : ' (Claude is not configured, so keyword rules label them)'}
+                </span>
+              </span>
+            </label>
+            <div className="row">
+              <Btn kind="primary" disabled={g.syncing} onAct={() => act(() => api.post('/gmail/sync'), 'Checking your mail')}>
+                Check now
+              </Btn>
+              <Btn kind="danger" onAct={async () => {
+                if (confirm('Disconnect Gmail? Access is revoked at Google. Emails already recorded stay.')) {
+                  await act(() => api.post('/gmail/disconnect'), 'Gmail disconnected');
+                }
+              }}>Disconnect</Btn>
+            </div>
+          </>
+        ) : g.configured && !editing ? (
+          <div className="row">
+            <Btn kind="primary" onAct={async () => {
+              const out = await act(() => api.post<{ url: string }>('/gmail/connect'));
+              if (out) window.location.assign(out.url);
+            }}>Connect Gmail</Btn>
+            <Btn kind="ghost" onClick={() => setEditing(true)}>Change the Google client</Btn>
+            <span className="dim">Google asks you to allow read-only access, then brings you back here.</span>
+          </div>
+        ) : null}
+      </section>
+
+      {!g.connected && (!g.configured || editing) && (
+        <section className="card stack">
+          <h2 style={{ margin: 0 }}>One-time setup at Google</h2>
+          <p className="dim">
+            Google only lets an app read Gmail through a client that you register. It takes about ten minutes and
+            belongs to your Google account alone.
+          </p>
+          <ol className="steps">
+            <li>Open <a href="https://console.cloud.google.com/projectcreate" target="_blank" rel="noreferrer">Google Cloud</a> and create a project (any name).</li>
+            <li>Enable the <a href="https://console.cloud.google.com/apis/library/gmail.googleapis.com" target="_blank" rel="noreferrer">Gmail API</a> for that project.</li>
+            <li>
+              Open <a href="https://console.cloud.google.com/auth/overview" target="_blank" rel="noreferrer">Google Auth Platform</a> and
+              press Get started: any app name, your own address as the contact, audience <strong>External</strong>.
+            </li>
+            <li>
+              Under <a href="https://console.cloud.google.com/auth/audience" target="_blank" rel="noreferrer">Audience</a>, press <strong>Publish app</strong>.
+              Otherwise the app stays in testing, where Google ends the connection every 7 days and only listed test users may connect.
+              When you connect, Google will warn that the app is unverified: that is expected for an app only you use.
+            </li>
+            <li>
+              Under <a href="https://console.cloud.google.com/auth/clients" target="_blank" rel="noreferrer">Clients</a>, create a client of
+              type <strong>Web application</strong> and add this authorized redirect URI:
+              <div className="row" style={{ marginTop: 6 }}>
+                <code>{g.redirect_uri}</code><Copy text={g.redirect_uri} />
+              </div>
+            </li>
+            <li>Paste the client ID and client secret here.</li>
+          </ol>
+          <div className="form-grid">
+            <Field label="Client ID" hint="Ends in .apps.googleusercontent.com" wide>
+              <input value={clientId} onChange={(e) => setClientId(e.target.value)} autoComplete="off" spellCheck={false}
+                     placeholder={g.client_id || ''} />
+            </Field>
+            <Field label="Client secret" hint="Stored on this server only. It is never shown again or sent to the browser." wide>
+              <input type="password" value={secret} onChange={(e) => setSecret(e.target.value)} autoComplete="new-password" />
+            </Field>
+          </div>
+          <div className="row">
+            <Btn kind="primary" disabled={!clientId.trim() || !secret.trim()} onAct={async () => {
+              const out = await act(() => api.put('/gmail/client', { client_id: clientId, client_secret: secret }), 'Saved. Now connect Gmail.');
+              if (out) { setSecret(''); setClientId(''); setEditing(false); }
+            }}>Save</Btn>
+            {editing && <Btn kind="ghost" onClick={() => setEditing(false)}>Cancel</Btn>}
+          </div>
+        </section>
+      )}
+    </div>
+  );
+}
+
 // ------------------------------------------------------------------- data ---
+function PipelineImport() {
+  const act = useAct('matches', 'applications', 'status', 'history');
+  const toast = useToast();
+  const input = useRef<HTMLInputElement>(null);
+  const { data } = useQuery({ queryKey: ['history'], queryFn: () => api.get<{ count: number }>('/settings/history') });
+  return (
+    <section className="card stack">
+      <h2 style={{ margin: 0 }}>Job-ops history</h2>
+      <p className="dim">
+        Import <code>apps/job-ops/data/pipeline.md</code> so postings you already applied to there are not offered again.
+        Entries ticked off as applied leave New (they move to Dismissed with a note), and anything already in the
+        apply queue is flagged. Entries closed there for a low score or as expired are ignored.
+        {data ? ` ${data.count} past application${data.count === 1 ? '' : 's'} on file.` : ''}
+      </p>
+      <input ref={input} type="file" accept=".md,text/markdown,text/plain" hidden onChange={async (e) => {
+        const file = e.target.files?.[0];
+        e.target.value = '';
+        if (!file) return;
+        const out = await act(async () => api.post<{ applied: number; added: number; dismissed: number; queued: unknown[] }>(
+          '/settings/import-pipeline', { text: await file.text() }));
+        if (out) {
+          toast(`${out.applied} past applications read, ${out.added} new. ${out.dismissed} matches left New`
+            + `${out.queued.length ? `; ${out.queued.length} in the apply queue are flagged` : ''}.`);
+        }
+      }} />
+      <div><Btn onClick={() => input.current?.click()}>Choose pipeline.md</Btn></div>
+    </section>
+  );
+}
+
 function DataTab() {
   const act = useAct('criteria', 'profile', 'bank', 'companies', 'outreach', 'status');
   const toast = useToast();
@@ -496,6 +662,7 @@ function DataTab() {
         <p className="dim">Import the connections CSV from your LinkedIn data export. Re-import any time: existing contacts are updated, and what you set by hand is kept.</p>
         <div><ImportContacts /></div>
       </section>
+      <PipelineImport />
       <section className="card stack">
         <h2 style={{ margin: 0 }}>Export</h2>
         <p className="dim">Criteria, profile, answer bank, company list and contacts as one JSON file. Resume files are not included.</p>

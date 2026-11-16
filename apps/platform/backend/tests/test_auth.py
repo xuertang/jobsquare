@@ -114,7 +114,7 @@ def test_worker_needs_its_token_and_a_session_is_not_enough(secured, db_path):
     assert secured.post("/api/worker/claim",
                         headers={"Authorization": "Bearer wrong"}).status_code == 401
     good = {"Authorization": "Bearer " + "w" * 40}
-    assert secured.post("/api/worker/claim", headers=good).json() == {"task": None}
+    assert secured.post("/api/worker/claim", headers=good).json() == {"task": None, "open_at_once": 10}
     # The dashboard session does not open the worker endpoints, and the
     # worker token does not open the dashboard's.
     secured.post("/api/auth/login", json={"password": PASSWORD})

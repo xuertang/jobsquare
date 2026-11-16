@@ -78,10 +78,11 @@ def test_approve_fill_review_submit_over_http(stack, db_path):
 
     match = http.get("/matches").json()["matches"][0]
     app = http.post(f"/matches/{match['id']}/approve").json()
-    assert worker.api.claim() is None, "approved is not launched: nothing for the worker yet"
+    assert worker.api.claim() == (None, 10), "approved is not launched: nothing for the worker yet"
     http.post(f"/applications/{app['id']}/launch").raise_for_status()
 
-    task = worker.api.claim()
+    task, open_at_once = worker.api.claim()
+    assert open_at_once == 10
     assert task["application_id"] == app["id"]
     assert http.get("/status").json()["worker"]["running"] is True
     worker._open(task)
@@ -125,4 +126,4 @@ def test_approve_fill_review_submit_over_http(stack, db_path):
     assert any(e["answer"] == "I want to build ledgers at Acme." for e in bank), \
         "the edited answer is saved back to the bank"
     assert http.get("/applications?scope=queue").json() == []
-    assert worker.api.claim() is None
+    assert worker.api.claim()[0] is None

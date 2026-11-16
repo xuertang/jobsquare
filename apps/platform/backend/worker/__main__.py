@@ -39,9 +39,10 @@ def main() -> None:
     ap.add_argument("--data-dir", type=Path,
                     default=Path(os.getenv("COPILOT_DATA_DIR", DEFAULT_DATA)),
                     help="where the browser profile lives")
-    ap.add_argument("--max-tabs", type=int, default=3,
-                    help="how many forms may be open for review at once")
-    ap.add_argument("--channel", default=os.getenv("COPILOT_BROWSER_CHANNEL") or None,
+    ap.add_argument("--max-tabs", type=int, default=None,
+                    help="how many forms to open together, overriding 'Forms open at "
+                         "once' in the dashboard settings (default 10)")
+    ap.add_argument("--channel", default=os.getenv("COPILOT_BROWSER_CHANNEL") or 'chrome',
                     help="'chrome' to use installed Chrome instead of bundled Chromium")
     ap.add_argument("--once", action="store_true", help="handle one fill, then exit")
     ap.add_argument("--headless", action="store_true",
@@ -58,7 +59,8 @@ def main() -> None:
         logging.warning("the API is remote but not HTTPS: the worker token and your "
                         "resume would travel unencrypted")
     worker = Worker(args.api, args.data_dir.expanduser().resolve(),
-                    max_tabs=max(1, args.max_tabs), channel=args.channel,
+                    max_tabs=max(1, args.max_tabs) if args.max_tabs else None,
+                    channel=args.channel,
                     headless=args.headless, token=token)
     try:
         worker.run(once=args.once)

@@ -7,6 +7,16 @@ export interface Match {
   score: number | null;
   rationale: string | null;
   score_error: string | null;
+  /** Scored from an earlier resume or preferences than the current ones. */
+  score_outdated: boolean;
+  /** The resume this match is judged against, when it has one of its own; null follows the default. */
+  resume_id: number | null;
+  resume_label: string | null;
+  /** In a rescore of selected matches that has not reached it yet. */
+  rescoring?: boolean;
+  note: string;
+  also_listed: { posting_id: number; title: string; location: string; url: string }[];
+  handled_before: HandledBefore | null;
   state: MatchState;
   snoozed_until: string | null;
   title: string;
@@ -39,6 +49,56 @@ export interface Answer {
   note: string;
 }
 
+export interface HandledBefore {
+  exact: boolean;      // this very posting, not just the same title at the company
+  on: string | null;
+  title: string;
+  note: string;
+  url: string;
+}
+
+export type MailKind = 'confirmation' | 'rejection' | 'interview' | 'assessment' | 'offer' | 'other';
+
+export interface MailEvent {
+  id: number;
+  gmail_id: string;
+  thread_id: string;
+  application_id: number;
+  kind: MailKind;
+  from_name: string;
+  from_email: string;
+  subject: string;
+  snippet: string;
+  reason: string;
+  source: 'rules' | 'claude';
+  uncertain: boolean;
+  status_before: string | null;
+  status_after: string | null;
+  reverted: boolean;
+  received_at: string;
+  count?: number;
+}
+
+export interface GmailState {
+  configured: boolean;
+  client_id: string;
+  connected: boolean;
+  email: string;
+  connected_at: string | null;
+  error: string;
+  use_claude: boolean;
+  redirect_uri: string;
+  llm: boolean;
+  syncing: boolean;
+  last_sync: {
+    at: string | null;
+    error: string | null;
+    result: { skipped?: string; listed?: number; checked?: number; matched?: number; status_changes?: number } | null;
+  } | null;
+  tracked: number;
+  events: number;
+}
+
 export interface Application {
   id: number;
   posting_id: number;
@@ -50,7 +110,7 @@ export interface Application {
   screenshot_path: string | null;
   notes: string;
   manual_reason: string;
-  fill_report: { captcha?: boolean; unfilled?: number; fields?: number; multi_step?: boolean };
+  fill_report: { captcha?: boolean; unfilled?: number; fields?: number; multi_step?: boolean; verification?: boolean };
   title: string;
   company: string;
   location: string;
@@ -60,6 +120,10 @@ export interface Application {
   score: number | null;
   closed: boolean;
   answers?: Answer[];
+  mail?: MailEvent | null;
+  mail_events?: MailEvent[];
+  handled_before?: HandledBefore | null;
+  duplicate_of?: { id: number; title: string; state: string; location: string } | null;
   answer_count?: number;
   flagged_count?: number;
   unfilled_count?: number;
@@ -131,6 +195,18 @@ export interface PostingDetail {
   duplicate: { id: number; posting_id: number; title: string; state: string } | null;
 }
 
+export interface RescoreState {
+  llm: boolean;
+  /** Label of the resume scores are based on, or null when there is none. */
+  resume: string | null;
+  /** False when there is neither a resume nor a work history to score against. */
+  has_background: boolean;
+  scored: number;
+  outdated: number;
+  rescoring: boolean;
+  /** Matches in a rescore of selected matches that are still to be scored. */
+  selected: number;
+}
 export interface Task {
   id: number;
   kind: string;
@@ -144,7 +220,7 @@ export interface Task {
 export interface Status {
   llm: { available: boolean; model: string };
   scheduler: { enabled: boolean; next_run: string | null };
-  worker: { running: boolean };
+  worker: { running: boolean; open_at_once: number };
   counts: {
     matches: Record<string, number>;
     queue: number;

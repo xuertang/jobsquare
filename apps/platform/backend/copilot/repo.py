@@ -241,15 +241,18 @@ def sync_match(conn: Conn, posting_id: int, passes: bool) -> bool:
 
 MATCH_SELECT = (
     "SELECT m.id, m.posting_id, m.score, m.rationale, m.score_model, m.scored_at, "
-    "m.score_error, m.state, m.snoozed_until, m.passes_filter, m.created_at, "
-    "p.title, p.location, p.remote, p.department, p.salary_range, p.url, p.apply_url, "
-    "p.ats_type, p.posted_at, p.first_seen, p.closed, p.company_id, p.external_id, "
+    "m.score_basis, m.resume_id, r.label AS resume_label, m.score_error, m.state, m.note, "
+    "m.snoozed_until, m.passes_filter, "
+    "m.created_at, p.title, p.location, p.remote, p.department, p.salary_range, p.url, "
+    "p.apply_url, p.ats_type, p.posted_at, p.first_seen, p.closed, p.dup_of, p.company_id, "
+    "p.external_id, "
     "p.requisition_id, (p.description IS NOT NULL) AS has_description, "
     "c.name AS company, c.board_token, c.aliases, "
     "a.id AS application_id, a.state AS application_state "
     "FROM matches m JOIN postings p ON p.id = m.posting_id "
     "JOIN companies c ON c.id = p.company_id "
-    "LEFT JOIN applications a ON a.posting_id = p.id")
+    "LEFT JOIN applications a ON a.posting_id = p.id "
+    "LEFT JOIN resumes r ON r.id = m.resume_id")
 
 
 def _match(row: Row | None) -> Row | None:
@@ -264,6 +267,8 @@ def list_matches(conn: Conn, *, state: str = "new", query: str = "",
                  limit: int = 500) -> list[Row]:
     sql = MATCH_SELECT + " WHERE m.state = ? AND m.passes_filter = 1"
     args: list[Any] = [state]
+    if state == "new":
+        sql += " AND p.dup_of IS NULL"       # a repeat listing is shown once, as its original
     if not include_closed:
         sql += " AND p.closed = 0"
     if query:
@@ -290,19 +295,22 @@ def match_counts(conn: Conn) -> dict[str, int]:
     out = {"new": 0, "approved": 0, "dismissed": 0, "snoozed": 0, "unscored": 0}
     for r in conn.execute(
             "SELECT m.state, COUNT(*) n FROM matches m JOIN postings p ON p.id = "
-            "m.posting_id WHERE m.passes_filter = 1 AND p.closed = 0 GROUP BY m.state"):
+            "m.posting_id WHERE m.passes_filter = 1 AND p.closed = 0 "
+            "AND (m.state != 'new' OR p.dup_of IS NULL) GROUP BY m.state"):
         out[r["state"]] = r["n"]
     out["unscored"] = conn.execute(
         "SELECT COUNT(*) FROM matches m JOIN postings p ON p.id = m.posting_id "
         "WHERE m.passes_filter = 1 AND p.closed = 0 AND m.state = 'new' "
-        "AND m.score IS NULL").fetchone()[0]
+        "AND p.dup_of IS NULL AND m.score IS NULL").fetchone()[0]
     return out
 
 
 def set_match_state(conn: Conn, match_id: int, state: str,
-                    snoozed_until: str | None = None) -> None:
-    conn.execute("UPDATE matches SET state = ?, snoozed_until = ?, updated_at = ? "
-                 "WHERE id = ?", (state, snoozed_until, now(), match_id))
+                    snoozed_until: str | None = None, note: str | None = None) -> None:
+    """`note` records why the app moved a match on its own; left alone when None."""
+    conn.execute("UPDATE matches SET state = ?, snoozed_until = ?, updated_at = ?, "
+                 "note = COALESCE(?, note) WHERE id = ?",
+                 (state, snoozed_until, now(), note, match_id))
 
 
 def wake_snoozed(conn: Conn) -> int:
@@ -313,23 +321,32 @@ def wake_snoozed(conn: Conn) -> int:
     return cur.rowcount
 
 
+# One posting as the scorer needs it, with the match it belongs to and the
+# resume that match is judged against (NULL = the default resume).
+SCORING_ROW = (
+    "SELECT m.id AS match_id, m.resume_id AS resume_id, p.*, c.name AS company, "
+    "c.board_token, c.board_config, c.aliases FROM matches m "
+    "JOIN postings p ON p.id = m.posting_id JOIN companies c ON c.id = p.company_id")
+
+
 def unscored_matches(conn: Conn, limit: int) -> list[Row]:
     """Matches still owed a score. One row per posting, so a posting is scored
     at most once; rescoring is an explicit action."""
     return [_posting(r) for r in _all(
         conn,
-        "SELECT m.id AS match_id, p.*, c.name AS company, c.board_token, "
-        "c.board_config, c.aliases FROM matches m JOIN postings p ON p.id = m.posting_id "
-        "JOIN companies c ON c.id = p.company_id WHERE m.score IS NULL "
-        "AND m.passes_filter = 1 AND m.state = 'new' AND p.closed = 0 "
+        f"{SCORING_ROW} WHERE m.score IS NULL "
+        "AND m.passes_filter = 1 AND m.state = 'new' AND p.closed = 0 AND p.dup_of IS NULL "
         "ORDER BY COALESCE(p.posted_at, p.first_seen) DESC LIMIT ?", (limit,))]
 
 
-def set_score(conn: Conn, match_id: int, score: int, rationale: str, model: str) -> None:
+def set_score(conn: Conn, match_id: int, score: int, rationale: str, model: str,
+              basis: str | None = None) -> None:
+    """`basis` is the fingerprint of the resume and preferences the score was
+    made from, so a later change to either can be told apart."""
     conn.execute(
         "UPDATE matches SET score = ?, rationale = ?, score_model = ?, scored_at = ?, "
-        "score_error = NULL, updated_at = ? WHERE id = ?",
-        (score, rationale, model, now(), now(), match_id))
+        "score_basis = ?, score_error = NULL, updated_at = ? WHERE id = ?",
+        (score, rationale, model, now(), basis, now(), match_id))
 
 
 def set_score_error(conn: Conn, match_id: int, error: str) -> None:
@@ -339,13 +356,112 @@ def set_score_error(conn: Conn, match_id: int, error: str) -> None:
 
 def clear_score(conn: Conn, match_id: int) -> None:
     conn.execute("UPDATE matches SET score = NULL, rationale = NULL, scored_at = NULL, "
-                 "score_error = NULL, updated_at = ? WHERE id = ?", (now(), match_id))
+                 "score_basis = NULL, score_error = NULL, updated_at = ? WHERE id = ?",
+                 (now(), match_id))
+
+
+# Scores worth replacing: still visible, still open, not already applied to.
+RESCORABLE = (
+    "m.score IS NOT NULL AND m.passes_filter = 1 AND p.closed = 0 "
+    "AND m.state IN ('new','snoozed','approved') AND NOT EXISTS (SELECT 1 FROM "
+    "applications a WHERE a.posting_id = p.id AND a.state = 'submitted')")
+# A score is outdated when it was made from a different resume or preferences
+# than the ones it would be made from now. Scores from before the fingerprint
+# existed carry none: those count as outdated only when they predate the
+# current resume. scoring.outdated() is the same rule for one row.
+OUTDATED = (
+    "((m.score_basis IS NOT NULL AND m.score_basis != :basis) OR (m.score_basis IS NULL "
+    "AND :resume_at IS NOT NULL AND COALESCE(m.scored_at, '') < :resume_at))")
+
+
+def _outdated(pinned: dict[int, str] | None) -> tuple[str, dict]:
+    """The outdated rule and its extra parameters when matches can be judged
+    against a resume of their own. `pinned` maps each such resume's id to its
+    fingerprint; a match with no resume of its own is compared with :basis.
+    A match given a resume after an unfingerprinted score is outdated too."""
+    if not pinned:
+        return OUTDATED, {}
+    ids = [int(i) for i in pinned]
+    whens = " ".join(f"WHEN {i} THEN :pin{i}" for i in ids)
+    sql = (f"((m.score_basis IS NOT NULL AND m.score_basis != CASE m.resume_id {whens} "
+           f"ELSE :basis END) OR (m.score_basis IS NULL AND (m.resume_id IN "
+           f"({','.join(map(str, ids))}) OR (:resume_at IS NOT NULL "
+           f"AND COALESCE(m.scored_at, '') < :resume_at))))")
+    return sql, {f"pin{i}": pinned[i] for i in ids}
+
+
+def rescore_counts(conn: Conn, basis: str, resume_at: str | None,
+                   pinned: dict[int, str] | None = None) -> dict[str, int]:
+    outdated, extra = _outdated(pinned)
+    row = conn.execute(
+        f"SELECT COUNT(*) AS scored, COALESCE(SUM({outdated}), 0) AS outdated "
+        f"FROM matches m JOIN postings p ON p.id = m.posting_id WHERE {RESCORABLE}",
+        {"basis": basis, "resume_at": resume_at, **extra}).fetchone()
+    return {"scored": row["scored"], "outdated": row["outdated"]}
+
+
+def rescore_candidates(conn: Conn, basis: str, resume_at: str | None,
+                       only_outdated: bool = True,
+                       pinned: dict[int, str] | None = None) -> list[Row]:
+    """Scored matches to score again, best current score first so the ones
+    most likely to be read are corrected first."""
+    outdated, extra = _outdated(pinned)
+    where = RESCORABLE + (f" AND {outdated}" if only_outdated else "")
+    return [_posting(dict(r)) for r in conn.execute(
+        f"{SCORING_ROW} WHERE {where} ORDER BY m.score DESC, m.id",
+        {"basis": basis, "resume_at": resume_at, **extra})]
+
+
+def scoring_rows(conn: Conn, match_ids: Iterable[int]) -> list[Row]:
+    """The chosen matches as the scorer needs them, best current score first.
+    Whatever their state: these were picked by hand."""
+    ids = sorted({int(i) for i in match_ids})
+    if not ids:
+        return []
+    return [_posting(dict(r)) for r in conn.execute(
+        f"{SCORING_ROW} WHERE m.id IN ({','.join('?' * len(ids))}) "
+        "ORDER BY (m.score IS NULL), m.score DESC, m.id", ids)]
+
+
+def set_match_resume(conn: Conn, match_id: int, resume_id: int | None) -> None:
+    """Which resume this match is judged against; None follows the default."""
+    conn.execute("UPDATE matches SET resume_id = ?, updated_at = ? WHERE id = ?",
+                 (resume_id, now(), match_id))
+
+
+# New matches with a low score. An outdated score is not grounds for dismissal:
+# it was made from an earlier resume or preferences and may simply be wrong.
+LOW_SCORE = ("m.state = 'new' AND m.passes_filter = 1 AND p.closed = 0 AND p.dup_of IS NULL "
+             "AND m.score IS NOT NULL AND m.score < :below")
+
+
+def low_score_counts(conn: Conn, below: int, basis: str, resume_at: str | None,
+                     pinned: dict[int, str] | None = None) -> dict:
+    """`count` is how many a bulk dismiss would take; `held` is how many more
+    score under the bar but are left alone because that score is outdated."""
+    outdated, extra = _outdated(pinned)
+    row = conn.execute(
+        f"SELECT COUNT(*) AS n, COALESCE(SUM({outdated}), 0) AS held FROM matches m "
+        f"JOIN postings p ON p.id = m.posting_id WHERE {LOW_SCORE}",
+        {"below": below, "basis": basis, "resume_at": resume_at, **extra}).fetchone()
+    return {"below": below, "count": row["n"] - row["held"], "held": row["held"]}
+
+
+def dismiss_low_scores(conn: Conn, below: int, basis: str, resume_at: str | None,
+                       pinned: dict[int, str] | None = None) -> int:
+    outdated, extra = _outdated(pinned)
+    cur = conn.execute(
+        "UPDATE matches SET state = 'dismissed', snoozed_until = NULL, updated_at = :now "
+        "WHERE id IN (SELECT m.id FROM matches m JOIN postings p ON p.id = m.posting_id "
+        f"WHERE {LOW_SCORE} AND NOT {outdated})",
+        {"below": below, "basis": basis, "resume_at": resume_at, "now": now(), **extra})
+    return cur.rowcount
 
 
 def digest_matches(conn: Conn, min_score: int) -> list[Row]:
     return [_match(r) for r in _all(
         conn, MATCH_SELECT + " WHERE m.state = 'new' AND m.passes_filter = 1 "
-        "AND p.closed = 0 AND m.notified_at IS NULL "
+        "AND p.closed = 0 AND p.dup_of IS NULL AND m.notified_at IS NULL "
         "AND (m.score IS NULL OR m.score >= ?) "
         "ORDER BY (m.score IS NULL), m.score DESC", (min_score,))]
 
@@ -392,6 +508,9 @@ def set_default_resume(conn: Conn, resume_id: int) -> None:
 
 
 def delete_resume(conn: Conn, resume_id: int) -> None:
+    # Matches judged against it fall back to the default; their scores then
+    # read as outdated, which they are.
+    conn.execute("UPDATE matches SET resume_id = NULL WHERE resume_id = ?", (resume_id,))
     conn.execute("DELETE FROM resumes WHERE id = ?", (resume_id,))
     if not conn.execute("SELECT 1 FROM resumes WHERE is_default = 1").fetchone():
         conn.execute("UPDATE resumes SET is_default = 1 WHERE id = "
@@ -405,8 +524,8 @@ def default_resume(conn: Conn) -> Row | None:
 # ---------------------------------------------------------- applications ---
 APP_SELECT = (
     "SELECT a.*, p.title, p.location, p.remote, p.url, p.apply_url, p.ats_type, "
-    "p.external_id, p.requisition_id, p.company_id, p.closed, p.posted_at, "
-    "c.name AS company, m.score, m.id AS match_id "
+    "p.external_id, p.requisition_id, p.company_id, p.closed, p.posted_at, p.dup_of, "
+    "c.name AS company, c.board_token, c.aliases, m.score, m.id AS match_id "
     "FROM applications a JOIN postings p ON p.id = a.posting_id "
     "JOIN companies c ON c.id = p.company_id "
     "LEFT JOIN matches m ON m.posting_id = p.id")
@@ -464,8 +583,9 @@ def delete_application(conn: Conn, application_id: int) -> None:
 
 
 def find_duplicate(conn: Conn, posting: Row) -> Row | None:
-    """Another application at the same company for the same requisition. A
-    repost under a new posting id keeps its requisition id, so both are checked."""
+    """Another application at the same company for the same job: the same
+    requisition (a repost under a new posting id keeps it), or a listing that
+    repeats this one (see dedupe)."""
     req = posting.get("requisition_id") or ""
     if req:
         # An id shared by many postings is a placeholder, not a requisition.
@@ -477,9 +597,11 @@ def find_duplicate(conn: Conn, posting: Row) -> Row | None:
     return _application(_one(
         conn,
         APP_SELECT + " WHERE p.company_id = ? AND p.id != ? AND "
-        "(p.external_id = ? OR (? != '' AND p.requisition_id = ?)) "
+        "(p.external_id = ? OR (? != '' AND p.requisition_id = ?) "
+        "OR p.dup_of = ? OR p.id = ? OR (p.dup_of IS NOT NULL AND p.dup_of = ?)) "
         "ORDER BY (a.state = 'submitted') DESC LIMIT 1",
-        (posting["company_id"], posting["id"], posting["external_id"], req, req)))
+        (posting["company_id"], posting["id"], posting["external_id"], req, req,
+         posting["id"], posting.get("dup_of"), posting.get("dup_of"))))
 
 
 def submitted_on(conn: Conn, day: str) -> int:
@@ -763,6 +885,150 @@ def followup_candidates(conn: Conn, days: int, max_followups: int) -> list[Row]:
         ORDER BY last.sent_at""", (cutoff, max_followups))
 
 
+# ------------------------------------------------------------- duplicates ---
+def dedupe_rows(conn: Conn) -> list[Row]:
+    """Every listing that passed the filter and has a description, with what
+    you have done about it. Closed ones too: a decision outlives its listing."""
+    return _all(
+        conn, "SELECT p.id, p.company_id, p.title, p.description, p.closed, p.dup_of, "
+        "m.state, (a.id IS NOT NULL) AS has_application, "
+        "COALESCE(a.state = 'submitted', 0) AS submitted "
+        "FROM postings p JOIN matches m ON m.posting_id = p.id AND m.passes_filter = 1 "
+        "LEFT JOIN applications a ON a.posting_id = p.id "
+        "WHERE p.description IS NOT NULL AND p.description != ''")
+
+
+def set_dup_of(conn: Conn, pairs: list[tuple[int, int | None]]) -> None:
+    conn.executemany("UPDATE postings SET dup_of = ? WHERE id = ?",
+                     [(dup, pid) for pid, dup in pairs])
+
+
+def duplicates(conn: Conn) -> dict[int, list[Row]]:
+    """original posting id -> the open listings that repeat it."""
+    out: dict[int, list[Row]] = {}
+    for r in _all(conn, "SELECT p.id AS posting_id, p.dup_of, p.title, p.location, p.url "
+                  "FROM postings p WHERE p.dup_of IS NOT NULL AND p.closed = 0 ORDER BY p.id"):
+        out.setdefault(r.pop("dup_of"), []).append(r)
+    return out
+
+
+# ---------------------------------------------------------------- history ---
+def add_history(conn: Conn, rows: list[Row]) -> int:
+    """Insert history rows; one already known (same source and url) is skipped."""
+    added = 0
+    for r in rows:
+        cur = conn.execute(
+            "INSERT OR IGNORE INTO applied_history(company_key, title_key, title, url, "
+            "url_key, job_ids, applied_on, note, created_at) VALUES (?,?,?,?,?,?,?,?,?)",
+            (r["company_key"], r["title_key"], r["title"], r["url"], r["url_key"],
+             r["job_ids"], r["applied_on"], r["note"], now()))
+        added += cur.rowcount
+    return added
+
+
+def list_history(conn: Conn) -> list[Row]:
+    return _all(conn, "SELECT * FROM applied_history ORDER BY applied_on DESC, id DESC")
+
+
+def history_count(conn: Conn) -> int:
+    return conn.execute("SELECT COUNT(*) FROM applied_history").fetchone()[0]
+
+
+def unhandled_matches(conn: Conn) -> list[Row]:
+    """New matches the app has never moved on its own (no note yet)."""
+    return [_match(r) for r in _all(
+        conn, MATCH_SELECT + " WHERE m.state = 'new' AND m.note = '' AND m.passes_filter = 1")]
+
+
+# ------------------------------------------------------------------ mail ---
+def tracked_applications(conn: Conn) -> list[Row]:
+    """Submitted applications, with what it takes to recognise their email."""
+    return _all(
+        conn, "SELECT a.id, a.status, a.created_at, a.submitted_at, p.title, "
+        "p.requisition_id, c.name AS company, c.board_token, c.aliases "
+        "FROM applications a JOIN postings p ON p.id = a.posting_id "
+        "JOIN companies c ON c.id = p.company_id "
+        "WHERE a.state = 'submitted' ORDER BY a.created_at")
+
+
+def mail_seen(conn: Conn, gmail_ids: list[str]) -> dict[str, str]:
+    """gmail id -> received_at, for the ids the sync has looked at before."""
+    out: dict[str, str] = {}
+    for i in range(0, len(gmail_ids), 400):
+        chunk = gmail_ids[i:i + 400]
+        marks = ",".join("?" * len(chunk))
+        out.update({r["gmail_id"]: r["received_at"] for r in conn.execute(
+            f"SELECT gmail_id, received_at FROM mail_seen WHERE gmail_id IN ({marks})", chunk)})
+    return out
+
+
+def mark_mail_seen(conn: Conn, gmail_id: str, received_at: str) -> None:
+    conn.execute("INSERT INTO mail_seen(gmail_id, received_at, seen_at) VALUES (?,?,?) "
+                 "ON CONFLICT(gmail_id) DO UPDATE SET seen_at = excluded.seen_at",
+                 (gmail_id, received_at, now()))
+
+
+def prune_mail_seen(conn: Conn, days: int = 180) -> int:
+    cutoff = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat(timespec="seconds")
+    return conn.execute("DELETE FROM mail_seen WHERE received_at < ?", (cutoff,)).rowcount
+
+
+def mail_event_ids(conn: Conn) -> set[str]:
+    return {r["gmail_id"] for r in conn.execute("SELECT gmail_id FROM mail_events")}
+
+
+MAIL_EVENT_COLS = ("gmail_id", "thread_id", "application_id", "kind", "from_name",
+                   "from_email", "subject", "snippet", "reason", "source", "uncertain",
+                   "status_before", "status_after", "received_at")
+
+
+def add_mail_event(conn: Conn, e: Row) -> int:
+    cols = [c for c in MAIL_EVENT_COLS if c in e]
+    cur = conn.execute(
+        f"INSERT INTO mail_events({', '.join(cols)}, created_at) "
+        f"VALUES ({', '.join('?' * len(cols))}, ?)", (*[e[c] for c in cols], now()))
+    return cur.lastrowid
+
+
+def _mail_event(row: Row | None) -> Row | None:
+    if row:
+        row["uncertain"] = bool(row["uncertain"])
+        row["reverted"] = bool(row["reverted"])
+    return row
+
+
+def get_mail_event(conn: Conn, event_id: int) -> Row | None:
+    return _mail_event(_one(conn, "SELECT * FROM mail_events WHERE id = ?", (event_id,)))
+
+
+def mail_events(conn: Conn, application_id: int) -> list[Row]:
+    return [_mail_event(r) for r in _all(
+        conn, "SELECT * FROM mail_events WHERE application_id = ? "
+        "ORDER BY received_at DESC, id DESC", (application_id,))]
+
+
+def latest_mail_events(conn: Conn) -> dict[int, Row]:
+    """application id -> its newest email, plus how many it has."""
+    out: dict[int, Row] = {}
+    for r in _all(conn, "SELECT * FROM mail_events ORDER BY received_at, id"):
+        count = out[r["application_id"]]["count"] + 1 if r["application_id"] in out else 1
+        out[r["application_id"]] = {**_mail_event(r), "count": count}
+    return out
+
+
+def mail_event_count(conn: Conn) -> int:
+    return conn.execute("SELECT COUNT(*) FROM mail_events").fetchone()[0]
+
+
+def update_mail_event(conn: Conn, event_id: int, fields: dict) -> None:
+    _update(conn, "mail_events", event_id, fields,
+            {"status_before", "status_after", "reverted", "application_id", "uncertain"})
+
+
+def delete_mail_event(conn: Conn, event_id: int) -> None:
+    conn.execute("DELETE FROM mail_events WHERE id = ?", (event_id,))
+
+
 # ----------------------------------------------------------------- tasks ---
 def _task(row: Row | None) -> Row | None:
     if row:
@@ -821,6 +1087,55 @@ def heartbeat_task(conn: Conn, task_id: int) -> None:
 def active_task(conn: Conn, dedupe_key: str) -> Row | None:
     return _task(_one(conn, "SELECT * FROM tasks WHERE dedupe_key = ? AND state IN "
                       "('queued','running') ORDER BY id DESC LIMIT 1", (dedupe_key,)))
+
+
+RESCORES = ("kind = 'score' AND state IN ('queued','running') AND "
+            "(dedupe_key = 'rescore' OR dedupe_key LIKE 'rescore:%')")
+
+
+def active_rescores(conn: Conn) -> list[Row]:
+    """Rescores queued or running: the bulk one and any hand-picked batches."""
+    return [_task(r) for r in _all(conn, f"SELECT * FROM tasks WHERE {RESCORES} ORDER BY id")]
+
+
+def cancel_rescores(conn: Conn) -> int:
+    cur = conn.execute(f"UPDATE tasks SET state = 'cancelled', finished_at = ? WHERE {RESCORES}",
+                       (now(),))
+    return cur.rowcount
+
+
+def rescoring_ids(conn: Conn) -> set[int]:
+    """Matches in a hand-picked rescore that is still queued or running and
+    has not reached them yet."""
+    out: set[int] = set()
+    for task in active_rescores(conn):
+        ids = [int(i) for i in task["payload"].get("match_ids") or []]
+        if not ids:
+            continue
+        rows = conn.execute(
+            f"SELECT id FROM matches WHERE id IN ({','.join('?' * len(ids))}) "
+            "AND (scored_at IS NULL OR scored_at <= ?)", (*ids, task["created_at"]))
+        out.update(r["id"] for r in rows)
+    return out
+
+
+def cancel_queued_fills(conn: Conn) -> int:
+    """Take back every fill the worker has not opened yet. Forms already open
+    in the worker are left alone."""
+    cur = conn.execute("UPDATE tasks SET state = 'cancelled', finished_at = ? WHERE "
+                       "kind = 'fill' AND state = 'queued'", (now(),))
+    return cur.rowcount
+
+
+def fill_active_ids(conn: Conn) -> set[int]:
+    """Applications the worker has, or is about to have: a fill queued or
+    open, or a filled form waiting for review."""
+    rows = conn.execute(
+        "SELECT a.id FROM applications a WHERE a.state IN ('filling','paused') "
+        "OR (a.state != 'submitted' AND EXISTS (SELECT 1 FROM tasks t WHERE "
+        "t.kind = 'fill' AND t.dedupe_key = 'fill:' || a.id "
+        "AND t.state IN ('queued','running')))").fetchall()
+    return {r["id"] for r in rows}
 
 
 def cancel_tasks(conn: Conn, dedupe_key: str) -> None:

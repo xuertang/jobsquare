@@ -20,7 +20,12 @@
 #
 # Before the first run: point the domain's DNS A record at the server, and
 # make sure ports 80 and 443 are open. Caddy gets the certificate by itself.
-set -euo pipefail
+set -Eeuo pipefail
+STOPPED=""
+# Report where a run stopped, once, from the top-level shell (not from the
+# subshell half of a pipeline, which would say it twice).
+trap 'code=$?; if [[ $BASH_SUBSHELL -eq 0 && -z "$STOPPED" ]]; then STOPPED=1
+  printf "\ndeploy.sh stopped: line %s failed (exit %s). Nothing after it ran; it is safe to run again.\n" "$LINENO" "$code" >&2; fi' ERR
 
 usage() {
   sed -n '2,24p' "$0" | sed 's/^# \{0,1\}//'
@@ -41,6 +46,9 @@ Options:
 
 Environment:
   COPILOT_SSH_OPTS   extra ssh options, for example "-p 2222 -i ~/.ssh/key"
+  COPILOT_CURL_OPTS  extra curl options for the checks at the end. While a new
+                     DNS record is still cached as missing on this machine:
+                     "--resolve copilot.example.com:443:203.0.113.7"
 USAGE
 }
 
@@ -113,7 +121,8 @@ PY="$PLATFORM/backend/.venv/bin/python"
 [[ -x "$PY" ]] || PY="$(command -v python3 || true)"
 
 # Replace or add KEY=VALUE in the server's .env. The value arrives on stdin.
-SETKV='set -e; umask 077; cd platform; touch .env; IFS= read -r value
+SETKV='set -e; umask 077; cd platform; touch .env; IFS= read -r value || [ -n "$value" ]
+[ -n "$value" ] || { echo "no value arrived for $1" >&2; exit 1; }
 tmp="$(mktemp)"; grep -v "^$1=" .env > "$tmp" || true
 printf "%s=%s\n" "$1" "$value" >> "$tmp"; cat "$tmp" > .env; rm -f "$tmp"'
 
@@ -194,7 +203,9 @@ if [[ "$state" == *apikey=missing* ]]; then
   if [[ -t 0 ]] && grep -q '^ANTHROPIC_API_KEY=.' "$PLATFORM/.env" 2>/dev/null; then
     read -r -p "    Copy ANTHROPIC_API_KEY from your local .env to the server? [y/N] " yn
     if [[ "$yn" =~ ^[Yy] ]]; then
-      sed -n 's/^ANTHROPIC_API_KEY=//p' "$PLATFORM/.env" | head -1 | remote "$SETKV" ANTHROPIC_API_KEY
+      # printf adds the newline: a .env whose last line is unterminated is common.
+      printf '%s\n' "$(sed -n 's/^ANTHROPIC_API_KEY=//p' "$PLATFORM/.env" | head -1 | tr -d '\r')" \
+        | remote "$SETKV" ANTHROPIC_API_KEY
       note "API key copied"
     fi
   else
@@ -233,12 +244,29 @@ src.backup(dst); dst.close(); src.close()'
   note "database, resumes and screenshots copied (the browser profile stays here)"
 fi
 
+# reach: say whether the domain resolves and whether 80 and 443 answer.
+reach() {
+  local ip="" p rc
+  [[ -n "$PY" ]] && ip="$("$PY" -c 'import socket, sys; print(socket.gethostbyname(sys.argv[1]))' "$DOMAIN" 2>/dev/null || true)"
+  if [[ -z "$ip" ]]; then note "DNS: $DOMAIN does not resolve yet (no A record, or still propagating)"; return 0; fi
+  note "DNS: $DOMAIN resolves to $ip"
+  for p in 80 443; do
+    rc=0; curl -s -o /dev/null --connect-timeout 5 "http://$ip:$p/" 2>/dev/null || rc=$?
+    case "$rc" in
+      28) note "port $p: no answer, so a firewall or security group is blocking it" ;;
+      7)  note "port $p: refused, so nothing is listening on it" ;;
+      *)  note "port $p: reachable" ;;
+    esac
+  done
+}
+
 # --------------------------------------------------------------------- start
 say "Building and starting the stack on the server (the first build takes a few minutes)"
 remote "cd platform && $COMPOSE up -d --build --remove-orphans 2>&1 | tail -n 12" </dev/null
 
 say "Waiting for $URL"
-CURL=(curl -sS --max-time 8)
+read -r -a CURL_OPTS <<< "${COPILOT_CURL_OPTS:-}"
+CURL=(curl -sS --max-time 8 ${CURL_OPTS[@]+"${CURL_OPTS[@]}"})
 [[ "$DOMAIN" == localhost || "$DOMAIN" == *.localhost ]] && CURL+=(-k)   # Caddy's own CA
 ok=0
 for _ in $(seq 1 40); do
@@ -247,6 +275,7 @@ for _ in $(seq 1 40); do
 done
 if [[ $ok -ne 1 ]]; then
   remote "cd platform && $COMPOSE ps && $COMPOSE logs --tail 15 caddy api" </dev/null || true
+  reach
   die "$URL did not answer. Usual causes: the domain's DNS does not point at the server yet, or ports 80 and 443 are closed. The stack is running; fix that and Caddy will pick it up."
 fi
 note "HTTPS is up"

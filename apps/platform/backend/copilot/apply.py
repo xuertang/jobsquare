@@ -17,7 +17,7 @@ import re
 
 from pydantic import BaseModel, Field
 
-from . import answers, db, llm, repo, seed
+from . import answers, db, history, llm, repo, scoring, seed
 
 TEXT_TYPES = {"text", "textarea", "email", "tel", "url", "number"}
 CHOICE_TYPES = {"select", "radio", "combobox", "checkboxes"}
@@ -121,12 +121,15 @@ _HINTS = [(k, re.compile(p, re.I)) for k, p in HINTS]
 
 
 def classify(field: dict) -> tuple[str, str]:
-    """(category, profile_key). Categories: restricted, consent, demographic,
-    standard, custom."""
+    """(category, profile_key). Categories: restricted, verification, consent,
+    demographic, standard, custom."""
     label = field.get("label") or ""
     ftype = field.get("type") or "text"
     if RESTRICTED.search(label) or ftype == "password":
         return "restricted", ""
+    if answers.is_verification(label, " ".join(str(field.get(k) or "")
+                                               for k in ("key", "name", "id"))):
+        return "verification", ""
     for key, pattern in _DEMOGRAPHIC:
         if pattern.search(label):
             return "demographic", key
@@ -283,11 +286,9 @@ def select_resume(posting: dict, resumes: list[dict]) -> dict | None:
     usable = [r for r in resumes if r.get("path")]
     if not usable:
         return None
-    hay = f"{posting.get('title', '')} {posting.get('department', '')}".lower()
     best, best_hits = None, 0
     for r in usable:
-        words = [w.strip().lower() for w in (r.get("keywords") or "").split(",") if w.strip()]
-        hits = sum(1 for w in words if w in hay)
+        hits = scoring.keyword_hits(r.get("keywords") or "", posting)
         if hits > best_hits:
             best, best_hits = r, hits
     return best or next((r for r in usable if r.get("is_default")), usable[0])
@@ -385,6 +386,9 @@ def plan(fields: list[dict], *, profile: dict, bank: list[dict], settings: dict,
 
         if category == "restricted":
             d["note"] = "Sensitive field: never filled automatically."
+            continue
+        if category == "verification":
+            d["note"] = "A code the site sends you to confirm it is you: type it yourself."
             continue
         if category == "consent":
             d["note"] = "Consent or acknowledgment: left for you to read and tick."
@@ -532,7 +536,11 @@ def approve(conn, match_id: int) -> dict:
         raise ApplyError(
             f"Already in your pipeline: “{dup['title']}” at {dup['company']} "
             f"({dup['state']}) has the same requisition.")
-    resume = select_resume(posting, repo.list_resumes(conn))
+    # The resume the match was scored against is the one to send, when it has
+    # a file; otherwise the one whose keywords fit, or the default.
+    judged = repo.get_resume(conn, match["resume_id"]) if match.get("resume_id") else None
+    resume = judged if judged and judged.get("path") else \
+        select_resume(posting, repo.list_resumes(conn))
     if posting["ats_type"] == "workday":
         app_id = repo.create_application(
             conn, posting["id"], state="needs_manual", resume=resume,
@@ -612,6 +620,57 @@ def launch(conn, application_id: int) -> dict:
     return {"task_id": task_id, "application": repo.get_application(conn, application_id)}
 
 
+def launch_all(conn) -> dict:
+    """Queue a fill for every application still waiting, best score first.
+
+    The warnings a card shows cannot be read fifty at a time, so here they
+    hold the application back instead: one already handled in job-ops, or a
+    second listing of a job that is already with the worker or in the manual
+    queue, is skipped and can still be launched on its own. With a daily cap,
+    only as many are queued as the cap has room for, counting the forms the
+    worker already has."""
+    past = history.index(conn)
+    active = repo.fill_active_ids(conn)
+    cap = int(seed.app_settings(conn)["daily_apply_cap"])
+    room = max(0, cap - repo.submitted_on(conn, db.today()) - len(active)) if cap else None
+    queued, held, skipped = 0, 0, []
+    for app in repo.list_applications(conn, submitted=False):
+        if app["state"] != "waiting" or app["id"] in active:
+            continue
+        reason = _held_back(conn, app, past, active)
+        if not reason and room is not None and queued >= room:
+            held += 1
+            continue
+        if not reason:
+            try:
+                launch(conn, app["id"])
+            except ApplyError as e:
+                reason = str(e)
+        if reason:
+            skipped.append({"id": app["id"], "title": app["title"],
+                            "company": app["company"], "reason": reason})
+            continue
+        active.add(app["id"])
+        queued += 1
+    return {"queued": queued, "skipped": skipped, "held": held, "cap": cap}
+
+
+def _held_back(conn, app: dict, past, active: set[int]) -> str:
+    """Why a batch launch leaves this application alone, or ""."""
+    hit = past.lookup(app)
+    if hit and hit["exact"]:
+        when = f" ({hit['on']})" if hit["on"] else ""
+        return (f"You handled this posting before, in job-ops{when}. "
+                "Launch it on its own if you mean to apply again.")
+    twin = repo.find_duplicate(conn, repo.get_posting(conn, app["posting_id"]))
+    if twin and twin["state"] != "submitted" and (
+            twin["id"] in active or twin["state"] == "needs_manual"):
+        where = "in the manual queue" if twin["state"] == "needs_manual" else "with the worker"
+        return (f"Same job as “{twin['title']}”, which is already {where}. "
+                "It is listed twice; apply once.")
+    return ""
+
+
 def _answer_row(d: dict) -> dict:
     value = d.get("value", "")
     if isinstance(value, list):
@@ -629,7 +688,11 @@ def _answer_row(d: dict) -> dict:
 def record_fill(conn, application_id: int, decisions: list[dict], results: dict[str, dict],
                 report: dict) -> dict:
     """Store what the worker did with each planned field and pause for review."""
+    asked_for_code = False
     for d in decisions:
+        if d.get("category") == "verification" or answers.is_verification(d["question"], d["key"]):
+            asked_for_code = True          # a one-time code is never written down
+            continue
         row = _answer_row(d)
         result = results.get(d["key"]) or {}
         if d["action"] == "fill" and not result.get("ok", False):
@@ -642,7 +705,7 @@ def record_fill(conn, application_id: int, decisions: list[dict], results: dict[
     # form adds to the report instead of replacing it.
     rows = repo.list_answers(conn, application_id)
     report = {**report, "unfilled": sum(1 for a in rows if a["status"] != "filled"),
-              "fields": len(rows)}
+              "fields": len(rows), "verification": asked_for_code}
     repo.update_application(conn, application_id, {"state": "paused", "fill_report": report})
     return report
 
@@ -652,7 +715,7 @@ def record_snapshot(conn, application_id: int, values: dict[str, str]) -> int:
     from what was filled means the user corrected it in the browser."""
     changed = 0
     for a in repo.list_answers(conn, application_id):
-        if a["field_key"] not in values:
+        if a["field_key"] not in values or answers.is_verification(a["question"], a["field_key"]):
             continue
         current = (values[a["field_key"]] or "").strip()
         planned = (a["answer"] or "").strip()
@@ -689,6 +752,8 @@ def finalize(conn, application_id: int, *, screenshot_path: str | None = None) -
     saved = 0
     for a in repo.list_answers(conn, application_id):
         if a["category"] != "custom" or a["status"] != "filled" or not a["answer"].strip():
+            continue
+        if answers.is_verification(a["question"], a["field_key"]):
             continue
         if a["edited"] or a["source"] in ("llm", "manual"):
             saved += int(bool(answers.save(conn, a["question"], a["answer"], app["company"])))

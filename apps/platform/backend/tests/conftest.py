@@ -95,6 +95,12 @@ def add_posting(conn, *, title="Senior Software Engineer, Backend", company_id=1
     return ids[0]
 
 
+def add_resume(conn, text="Alex Rivera. Seven years building payment ledgers in Python.",
+               label="General") -> int:
+    """Scoring needs something to judge fit against; most scoring tests start here."""
+    return repo.add_resume(conn, label=label, text=text, is_default=True)
+
+
 class FakeMessages:
     """Stands in for client.beta.messages. Records every call."""
 

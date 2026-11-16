@@ -1,11 +1,21 @@
 """The apply worker: opens an approved application in a visible browser,
 fills what it can, and stops. It never clicks submit. While the form is
 paused it watches for the user's edits and for the confirmation page, then
-records what was actually submitted."""
+records what was actually submitted.
+
+Forms open in batches: up to a set number together, then nothing new until
+every one of them is submitted or closed. Finishing a form never makes
+another one open in front of the one you moved on to.
+
+A form is filled at the pace the API sets: typed key by key, with a pause
+after each field, one form at a time in the order they were opened. The
+loop does one field per pass, so the forms already filled are still watched
+for your edits and your submit while the next one is being typed."""
 from __future__ import annotations
 
 import logging
 import time
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -24,6 +34,7 @@ FORM_WAIT = 120          # seconds to wait for a form (time to clear a challenge
 HEARTBEAT = 10
 IDLE_POLL = 3.0
 ACTIVE_POLL = 1.0
+DEFAULT_TABS = 10        # forms opened together when neither the flag nor the API says
 
 
 @dataclass
@@ -38,10 +49,16 @@ class Session:
     last_values: dict[str, str] = field(default_factory=dict)
     baseline: bool = False
     last_beat: float = 0.0
+    filler: Iterator[None] | None = None         # a fill in progress, one field per step
 
     @property
     def app_id(self) -> int:
         return self.task["application_id"]
+
+    @property
+    def pace(self) -> dict:
+        """{"key_ms", "field_ms"} from the API; empty fills at once."""
+        return self.task.get("pace") or {}
 
     @property
     def label(self) -> str:
@@ -51,12 +68,14 @@ class Session:
 
 class Worker:
     def __init__(self, api_url: str, data_dir: Path, *, headless: bool = False,
-                 max_tabs: int = 3, channel: str | None = None,
+                 max_tabs: int | None = None, channel: str | None = None,
                  token: str | None = None) -> None:
         self.api = Api(api_url, token)
         self.data_dir = data_dir
         self.headless = headless
-        self.max_tabs = max_tabs
+        self.max_tabs = max_tabs             # --max-tabs; None: the dashboard setting decides
+        self.limit = max_tabs or DEFAULT_TABS
+        self.sealed = False                  # this batch takes no more forms
         self.channel = channel
         self.sessions: list[Session] = []
         self.context: BrowserContext | None = None
@@ -97,18 +116,17 @@ class Worker:
 
     # ------------------------------------------------------------ loop ---
     def run(self, once: bool = False) -> None:
-        log.info("apply worker ready (up to %d tab(s)); waiting for approved fills",
-                 self.max_tabs)
+        log.info("apply worker ready; waiting for approved fills")
         handled = 0
         while True:
             try:
-                if len(self.sessions) < self.max_tabs and not (once and handled):
-                    task = self.api.claim()
-                    if task:
-                        handled += 1
-                        self._open(task)
+                if not (once and handled) and self._take():
+                    handled += 1
+                elif not self.sessions:
+                    self._close_browser()        # nothing open and nothing to open
                 for s in list(self.sessions):
                     self._tick(s)
+                    self._beat_all()     # one slow fill must not starve the rest
             except httpx.HTTPStatusError as e:
                 if e.response.status_code in (401, 503):
                     log.error("the API refused the worker (%s). Check COPILOT_WORKER_TOKEN "
@@ -121,11 +139,51 @@ class Worker:
             except httpx.HTTPError as e:
                 log.warning("API unreachable (%s); retrying", e)
                 time.sleep(5)
-            if not self.sessions:
-                self._close_browser()
-                if once and handled:
-                    return
-            time.sleep(ACTIVE_POLL if self.sessions else IDLE_POLL)
+            if not self.sessions and once and handled:
+                return
+            # Between batches the window stays: the next batch opens in it.
+            time.sleep(self._nap())
+
+    def _nap(self) -> float:
+        """How long to wait before the next pass. While a form is being typed
+        into, that is its pause between fields."""
+        typing = next((s for s in self.sessions if s.filler is not None), None)
+        if typing is not None:
+            return (typing.pace.get("field_ms") or 0) / 1000
+        return ACTIVE_POLL if self.sessions else IDLE_POLL
+
+    def _take(self) -> bool:
+        """Claim and open one more form if the batch is still being opened.
+        True when a fill was claimed.
+
+        A batch starts when no form is open and grows, one form per call, to
+        the limit or until the queue runs dry; a form that fails to open on
+        the way is made up for. Then the batch is sealed: nothing is claimed
+        until every form in it is submitted, closed or handed back."""
+        if not self.sessions:
+            self.sealed = False              # the last batch is finished
+        if self.sealed:
+            return False
+        task = None
+        if len(self.sessions) < self.limit:
+            task, limit = self.api.claim()
+            if limit and not self.max_tabs and int(limit) != self.limit:
+                self.limit = max(1, int(limit))
+                log.info("opening up to %d form(s) at a time (set in the dashboard)",
+                         self.limit)
+        if task is not None:
+            self._open(task)
+            return True
+        if self.sessions:                    # full, or nothing left to take
+            self.sealed = True
+            log.info("%d form(s) open. Nothing new opens until all of them are "
+                     "submitted or closed.", len(self.sessions))
+            if len(self.sessions) > 1:       # the last tab opened is in front: show the
+                try:                         # first, which is the one filled first
+                    self.sessions[0].page.bring_to_front()
+                except PlaywrightError:
+                    pass
+        return False
 
     # --------------------------------------------------------- session ---
     def _open(self, task: dict) -> None:
@@ -166,13 +224,8 @@ class Worker:
                              "submitted. Launch the fill again, or mark it submitted "
                              "if you did apply.")
             return
-        now = time.monotonic()
-        if now - s.last_beat > HEARTBEAT:
-            s.last_beat = now
-            if self.api.heartbeat(s.task["id"]) == "cancelled":
-                log.info("cancelled from the dashboard: %s", s.label)
-                self._drop(s)
-                return
+        if not self._beat(s):
+            return
         try:
             if s.state == "loading":
                 self._tick_loading(s)
@@ -182,10 +235,34 @@ class Worker:
             # Mid-navigation reads fail; the next tick sees the settled page.
             log.debug("tick skipped for %s: %s", s.label, str(e).splitlines()[0])
 
+    def _beat(self, s: Session) -> bool:
+        """Tell the API this form is still open. False when it was cancelled
+        from the dashboard, and the session is gone."""
+        now = time.monotonic()
+        if now - s.last_beat <= HEARTBEAT:
+            return True
+        s.last_beat = now
+        if self.api.heartbeat(s.task["id"]) == "cancelled":
+            log.info("cancelled from the dashboard: %s", s.label)
+            self._drop(s)
+            return False
+        return True
+
+    def _beat_all(self) -> None:
+        """Filling one form can take a minute. With many forms open, the others
+        would go quiet for the sum of those and be released as stale."""
+        for s in list(self.sessions):
+            self._beat(s)
+
     def _tick_loading(self, s: Session) -> None:
-        if s.adapter.form_present(s.page):
-            s.baseline = s.adapter.confirmation_wording(s.page)
-            self._fill_new(s)
+        if s.filler is not None or s.adapter.form_present(s.page):
+            if s.filler is None:
+                if not self._may_fill(s):
+                    return                   # another form is being typed: this one is next
+                s.baseline = s.adapter.confirmation_wording(s.page)
+                s.filler = self._fill_new(s)
+            if self._step(s):
+                return                       # more fields to go
             s.state = "paused"
             log.info("filled and paused for review: %s", s.label)
             return
@@ -200,18 +277,47 @@ class Worker:
                              "by a CAPTCHA or bot check.", needs_manual=True)
 
     def _tick_paused(self, s: Session) -> None:
-        if s.adapter.confirmed(s.page, s.baseline):
+        if s.filler is not None:         # a later step is being typed
+            if self._step(s):
+                return
+        elif s.adapter.confirmed(s.page, s.baseline):
             self._submitted(s)
             return
         current = form.values(s.page, s.adapter.root)
-        if any(k not in s.seen for k in current):
-            self._fill_new(s)            # a new step or a conditional question
+        if any(k not in s.seen for k in current) and self._may_fill(s):
+            s.filler = self._fill_new(s)     # a new step or a conditional question
+            if self._step(s):
+                return
             current = form.values(s.page, s.adapter.root)
         if current != s.last_values:
             s.last_values = current
             self.api.snapshot(s.app_id, current)
 
-    def _fill_new(self, s: Session) -> None:
+    def _may_fill(self, s: Session) -> bool:
+        """One form is typed into at a time, in the order they were opened."""
+        return all(o.filler is None for o in self.sessions if o is not s)
+
+    def _step(self, s: Session) -> bool:
+        """Carry on the fill in progress: one field when the form is typed at
+        a pace, all of it when it is filled at once. True while fields remain.
+        A fill that breaks is dropped; the next pass starts it over, and what
+        already went in is kept as prefilled."""
+        paced = bool(s.pace.get("key_ms") or s.pace.get("field_ms"))
+        try:
+            next(s.filler)
+            while not paced:
+                next(s.filler)
+            return True
+        except StopIteration:
+            s.filler = None
+            return False
+        except Exception:
+            s.filler = None
+            raise
+
+    def _fill_new(self, s: Session) -> Iterator[None]:
+        """Fill the fields not seen yet. Yields after each field it fills, so
+        the loop can look at the other forms in between; `_step` drives it."""
         fields = [f for f in form.extract(s.page, s.adapter.root) if f["key"] not in s.seen]
         if not fields:
             return
@@ -221,19 +327,25 @@ class Worker:
         decisions = self.api.plan(s.app_id, fields)
         prefilled = {f["key"] for f in fields if f.get("value") and f["type"] != "file"}
         results: dict[str, dict] = {}
-        form.set_filling(s.page, True)
+        key_ms = int(s.pace.get("key_ms") or 0)
+        form.set_filling(s.page, True)       # the page refuses a submit while this is on
         try:
             for d in decisions:
-                if d["action"] != "fill":
+                # A verification code is yours to type, whatever the plan says.
+                if d["action"] != "fill" or d.get("category") == "verification":
                     continue
                 if d["key"] in prefilled:
                     results[d["key"]] = {"ok": True, "error": ""}   # keep what is there
                     continue
-                results[d["key"]] = form.fill(s.page, d, s.resume_path)
+                results[d["key"]] = form.fill(s.page, d, s.resume_path, key_ms)
                 if results[d["key"]]["ok"]:
                     s.adapter.after_fill(s.page, d)
+                yield
         finally:
-            form.set_filling(s.page, False)
+            try:
+                form.set_filling(s.page, False)
+            except PlaywrightError:
+                pass                         # the tab is gone
         s.seen.update(f["key"] for f in fields)
         report = {"captcha": s.adapter.has_captcha(s.page), "url": s.page.url,
                   "blocked_submits": form.blocked_submits(s.page),
@@ -266,6 +378,9 @@ class Worker:
     def _drop(self, s: Session, close_after: int = 0) -> None:
         if s in self.sessions:
             self.sessions.remove(s)
+        if s.filler is not None:             # end a fill in progress here and now
+            s.filler.close()
+            s.filler = None
         try:
             if not s.page.is_closed():
                 if close_after:

@@ -19,6 +19,20 @@ how i if in is it its me my of on or our please so that the their them there the
 those to us was we were what when where which who will with would you your yours
 tell describe explain share briefly about role position company team job here
 """.split())
+# A code the site emails or texts to confirm it is you (Greenhouse's "Security
+# code" boxes). It is typed by you, once: never planned, stored or remembered.
+VERIFICATION = re.compile(
+    r"\b(security|verification|one[- ]time|confirmation|access|auth\w*|login|2fa|mfa)\s*code\b|"
+    r"\bcode\b.{0,30}\b(was|has been|we(?:'ve| have)?) sent\b|\bsent\b.{0,40}\bcode\b|"
+    r"\benter (the|your) code\b|\b(otp|passcode)\b", re.I)
+VERIFICATION_KEY = re.compile(
+    r"security[-_]?(code|input)|verif\w*[-_]?code|(^|[-_:])otp([-_]|$)|one[-_]?time", re.I)
+
+
+def is_verification(question: str = "", key: str = "") -> bool:
+    return bool(VERIFICATION.search(question or "") or VERIFICATION_KEY.search(key or ""))
+
+
 def _stem(word: str) -> str:
     """Tiny suffix stripper: enough to fold plurals and verb endings."""
     if len(word) > 4 and word.endswith("ies"):
@@ -86,6 +100,8 @@ def lookup(bank: list[dict], question: str, company: str = "") -> tuple[dict | N
     vec = embedder.embed(q)
     best, best_sim = None, 0.0
     for entry in bank:
+        if is_verification(entry["question"]):
+            continue
         sim = 1.0 if canonical(entry["question"]) == q else cosine(vec, entry["embedding"])
         if sim > best_sim:
             best, best_sim = entry, sim
@@ -96,7 +112,7 @@ def save(conn, question: str, answer: str, company: str = "") -> int:
     """Insert, or update the entry that already holds this question."""
     q = canonical(question, company)
     answer = (answer or "").strip()
-    if not q or not answer:
+    if not q or not answer or is_verification(question):
         return 0
     entry, sim = lookup(repo.list_bank(conn), question, company)
     if entry and sim >= 0.93:
@@ -104,6 +120,14 @@ def save(conn, question: str, answer: str, company: str = "") -> int:
         return entry["id"]
     display = re.sub(r"\s+", " ", question).strip()
     return repo.add_bank(conn, display, answer, embedder.embed(q))
+
+
+def purge_verification(conn) -> int:
+    """Remove one-time codes an earlier version saved as if they were answers."""
+    stale = [e["id"] for e in repo.list_bank(conn) if is_verification(e["question"])]
+    for bank_id in stale:
+        repo.delete_bank(conn, bank_id)
+    return len(stale)
 
 
 def reembed(conn) -> None:

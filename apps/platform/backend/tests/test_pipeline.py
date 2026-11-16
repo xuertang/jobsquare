@@ -2,9 +2,9 @@ from types import SimpleNamespace
 
 import pytest
 
-from copilot import config, db, digest, llm, normalize, pipeline, repo, scraper, tasks
+from copilot import config, db, digest, llm, normalize, pipeline, repo, scoring, scraper, tasks
 from copilot.scoring import Score
-from tests.conftest import add_posting
+from tests.conftest import add_posting, add_resume
 
 Job = scraper.modules().models.Job
 
@@ -132,6 +132,7 @@ def test_scoring_is_skipped_without_credentials(db_path, conn):
 
 def test_score_is_cached_per_posting(db_path, fake_llm):
     with db.session(db_path) as conn:
+        add_resume(conn)
         add_posting(conn, external_id="1")
         add_posting(conn, external_id="2", title="Backend Engineer")
     fake = fake_llm(parsed=Score(score=140, rationale="Strong — fit\nGap: Go\nextra"))
@@ -148,6 +149,7 @@ def test_score_is_cached_per_posting(db_path, fake_llm):
 
 def test_score_cap_limits_a_run(db_path, fake_llm):
     with db.session(db_path) as conn:
+        add_resume(conn)
         for i in range(5):
             add_posting(conn, external_id=str(i))
     fake_llm(parsed=Score(score=70, rationale="a\nb"))
@@ -157,12 +159,221 @@ def test_score_cap_limits_a_run(db_path, fake_llm):
 
 def test_refusal_is_recorded_and_does_not_stop_the_run(db_path, fake_llm):
     with db.session(db_path) as conn:
+        add_resume(conn)
         add_posting(conn)
     fake_llm(parsed=None, stop_reason="refusal")
     out = pipeline.run_score(db_path)
     assert out["scored"] == 0 and out["failed"] == 1
     with db.session(db_path) as conn:
         assert "declined" in repo.list_matches(conn)[0]["score_error"]
+
+
+def test_nothing_is_scored_until_there_is_a_resume(db_path, fake_llm, profile):
+    with db.session(db_path) as conn:
+        add_posting(conn)
+    fake = fake_llm(parsed=Score(score=70, rationale="a\nb"))
+    out = pipeline.run_score(db_path)
+    assert out["scored"] == 0 and "no resume" in out["skipped"]
+    assert fake.calls == [], "a score with nothing to judge against is not worth a call"
+    with db.session(db_path) as conn:
+        assert repo.list_matches(conn)[0]["score"] is None
+        # A work history in the profile is enough background to score against.
+        repo.set_config(conn, "profile", "work_history", profile["work_history"])
+    assert pipeline.run_score(db_path)["scored"] == 1
+
+
+# ---------------------------------------------------------------- rescore ---
+def scored_matches(db_path, n=3):
+    """n postings scored against a first resume. Returns the resume id."""
+    with db.session(db_path) as conn:
+        resume_id = add_resume(conn, text="First draft. Python.")
+        for i in range(n):
+            add_posting(conn, external_id=str(i), title=f"Engineer {i}")
+    return resume_id
+
+
+def counts(db_path):
+    with db.session(db_path) as conn:
+        cur = scoring.current_basis(conn)
+        return repo.rescore_counts(conn, cur["basis"], cur["resume_at"])
+
+
+def test_rescore_replaces_scores_made_from_an_earlier_resume(db_path, fake_llm):
+    resume_id = scored_matches(db_path)
+    fake = fake_llm(parsed=Score(score=40, rationale="old\nold"))
+    assert pipeline.run_score(db_path)["scored"] == 3
+    assert counts(db_path) == {"scored": 3, "outdated": 0}
+    assert pipeline.run_score(db_path, rescore="outdated") == {"scored": 0, "remaining": 0}
+
+    with db.session(db_path) as conn:
+        repo.update_resume(conn, resume_id, {"text": "Final resume. Payments, ledgers, Go."})
+    assert counts(db_path) == {"scored": 3, "outdated": 3}
+    with db.session(db_path) as conn:
+        cur = scoring.current_basis(conn)
+        rows = repo.list_matches(conn)
+        assert all(scoring.outdated(m, cur) for m in rows), "the row rule matches the SQL rule"
+
+    fake.parsed = Score(score=88, rationale="new\nnew")
+    out = pipeline.run_score(db_path, rescore="outdated")
+    assert out == {"scored": 3, "failed": 0, "remaining": 0}
+    assert len(fake.calls) == 6
+    assert "Final resume" in fake.calls[-1]["system"][-1]["text"]
+    assert counts(db_path) == {"scored": 3, "outdated": 0}
+    with db.session(db_path) as conn:
+        rows = repo.list_matches(conn)
+        assert {m["score"] for m in rows} == {88} and rows[0]["rationale"] == "new\nnew"
+        assert not any(scoring.outdated(m, scoring.current_basis(conn)) for m in rows)
+    assert pipeline.run_score(db_path, rescore="outdated")["scored"] == 0, "nothing left to redo"
+
+
+def test_changed_preferences_also_outdate_a_score(db_path, fake_llm):
+    scored_matches(db_path, n=1)
+    fake_llm(parsed=Score(score=60, rationale="a\nb"))
+    pipeline.run_score(db_path)
+    with db.session(db_path) as conn:
+        search = dict(repo.get_config(conn, "criteria", "search"))
+        repo.set_config(conn, "criteria", "search", {**search, "max_age_days": 30})
+    assert counts(db_path)["outdated"] == 0, "a filter change does not touch what a score is based on"
+    with db.session(db_path) as conn:
+        repo.set_config(conn, "criteria", "search", {**search, "preferences": "Remote only."})
+    assert counts(db_path)["outdated"] == 1
+
+
+def test_scores_from_before_the_fingerprint_are_dated_by_the_resume(db_path, fake_llm):
+    """The case this was built for: matches scored on an empty profile, resume
+    uploaded afterwards. Those rows carry no fingerprint."""
+    with db.session(db_path) as conn:
+        before = repo.match_for_posting(conn, add_posting(conn, external_id="1"))["id"]
+        after = repo.match_for_posting(conn, add_posting(conn, external_id="2"))["id"]
+        repo.set_score(conn, before, 55, "a\nb", "m")
+        repo.set_score(conn, after, 66, "a\nb", "m")
+        assert repo.rescore_counts(conn, "x", None) == {"scored": 2, "outdated": 0}, \
+            "with no resume there is nothing newer to compare against"
+        add_resume(conn)
+        conn.execute("UPDATE matches SET scored_at = '2026-11-01T00:00:00+00:00' WHERE id = ?", (before,))
+        conn.execute("UPDATE matches SET scored_at = '2099-01-01T00:00:00+00:00' WHERE id = ?", (after,))
+        cur = scoring.current_basis(conn)
+        flags = {m["id"]: scoring.outdated(m, cur) for m in repo.list_matches(conn)}
+    assert flags == {before: True, after: False}
+    assert counts(db_path) == {"scored": 2, "outdated": 1}
+    fake = fake_llm(parsed=Score(score=90, rationale="a\nb"))
+    assert pipeline.run_score(db_path, rescore="outdated")["scored"] == 1
+    assert len(fake.calls) == 1
+    with db.session(db_path) as conn:
+        assert repo.get_match(conn, before)["score"] == 90
+        assert repo.get_match(conn, after)["score"] == 66
+    assert counts(db_path)["outdated"] == 0
+
+
+def test_rescore_all_skips_what_no_longer_matters(db_path, fake_llm):
+    scored_matches(db_path, n=5)
+    fake = fake_llm(parsed=Score(score=50, rationale="a\nb"))
+    pipeline.run_score(db_path)
+    with db.session(db_path) as conn:
+        ids = [m["id"] for m in repo.list_matches(conn)]
+        repo.set_match_state(conn, ids[0], "dismissed")
+        conn.execute("UPDATE postings SET closed = 1 WHERE id = "
+                     "(SELECT posting_id FROM matches WHERE id = ?)", (ids[1],))
+        conn.execute("UPDATE matches SET passes_filter = 0 WHERE id = ?", (ids[2],))
+        submitted = repo.get_match(conn, ids[3])["posting_id"]
+        conn.execute("INSERT INTO applications(posting_id, state, created_at, updated_at) "
+                     "VALUES (?, 'submitted', ?, ?)", (submitted, db.now(), db.now()))
+        repo.set_match_state(conn, ids[3], "approved")
+    assert counts(db_path) == {"scored": 1, "outdated": 0}
+    fake.calls.clear()
+    fake.parsed = Score(score=77, rationale="a\nb")
+    assert pipeline.run_score(db_path, rescore="all")["scored"] == 1
+    assert len(fake.calls) == 1
+    with db.session(db_path) as conn:
+        assert [repo.get_match(conn, i)["score"] for i in ids] == [50, 50, 50, 50, 77]
+
+
+def test_a_failed_rescore_keeps_the_old_score(db_path, fake_llm):
+    resume_id = scored_matches(db_path, n=1)
+    fake = fake_llm(parsed=Score(score=64, rationale="keep\nme"))
+    pipeline.run_score(db_path)
+    with db.session(db_path) as conn:
+        repo.update_resume(conn, resume_id, {"text": "Changed."})
+    fake.parsed, fake.stop_reason = None, "refusal"
+    out = pipeline.run_score(db_path, rescore="outdated")
+    assert out == {"scored": 0, "failed": 1, "remaining": 0}
+    with db.session(db_path) as conn:
+        m = repo.list_matches(conn)[0]
+    assert (m["score"], m["rationale"], m["score_error"]) == (64, "keep\nme", None)
+    assert counts(db_path)["outdated"] == 1, "still owed, so the next rescore retries it"
+
+
+def test_scores_are_saved_chunk_by_chunk_and_a_rescore_can_be_stopped(db_path, fake_llm, monkeypatch):
+    monkeypatch.setattr(pipeline, "SCORE_CHUNK", 2)
+    resume_id = scored_matches(db_path, n=5)
+    fake_llm(parsed=Score(score=30, rationale="a\nb"))
+    assert pipeline.run_score(db_path) == {"scored": 5, "failed": 0, "remaining": 0}
+    with db.session(db_path) as conn:
+        repo.update_resume(conn, resume_id, {"text": "Changed."})
+    fake_llm(parsed=Score(score=80, rationale="a\nb"))
+    asked = []
+
+    def stop_after_first_chunk():
+        asked.append(counts(db_path)["outdated"])
+        return len(asked) > 1
+
+    out = pipeline.run_score(db_path, rescore="outdated", should_stop=stop_after_first_chunk)
+    assert out == {"scored": 2, "failed": 0, "remaining": 3, "stopped": True}
+    assert asked == [5, 3], "the first chunk was already saved when the stop was checked"
+    assert counts(db_path) == {"scored": 5, "outdated": 3}
+
+
+def test_bulk_rescore_runs_as_a_task_and_stops_when_cancelled(db_path, fake_llm, monkeypatch):
+    monkeypatch.setattr(pipeline, "SCORE_CHUNK", 1)
+    resume_id = scored_matches(db_path, n=3)
+    fake_llm(parsed=Score(score=30, rationale="a\nb"))
+    pipeline.run_score(db_path)
+    with db.session(db_path) as conn:
+        repo.update_resume(conn, resume_id, {"text": "Changed."})
+
+    def cancel_after_one(kwargs):
+        with db.session(db_path) as conn:
+            repo.cancel_tasks(conn, tasks.RESCORE_KEY)   # what the Stop button does
+        return Score(score=95, rationale="a\nb")
+
+    fake_llm(parsed=cancel_after_one)
+    with db.session(db_path) as conn:
+        tid, created = repo.enqueue(conn, "score", {"rescore": "outdated"},
+                                    dedupe_key=tasks.RESCORE_KEY)
+        assert created and not repo.enqueue(conn, "score", {"rescore": "all"},
+                                            dedupe_key=tasks.RESCORE_KEY)[1], "one at a time"
+    assert tasks.run_pending(db_path) == 1
+    with db.session(db_path) as conn:
+        assert repo.get_task(conn, tid)["result"] == {
+            "scored": 1, "failed": 0, "remaining": 2, "stopped": True}
+    assert counts(db_path) == {"scored": 3, "outdated": 2}
+
+
+def test_existing_database_gains_the_fingerprint_column(tmp_path):
+    """A database created before this release has no score_basis column."""
+    import sqlite3
+    path = tmp_path / "old.db"
+    old = db.SCHEMA.read_text().replace(
+        "  score_basis   TEXT,                       -- fingerprint of the resume and "
+        "preferences scored against\n", "")
+    assert "score_basis" not in old
+    raw = sqlite3.connect(path)
+    raw.executescript(old)
+    raw.execute("INSERT INTO companies(name, ats_type, board_token, created_at) "
+                "VALUES ('Acme', 'greenhouse', 'acme', '2026-01-01')")
+    raw.execute("INSERT INTO postings(company_id, external_id, title, url, ats_type, first_seen, "
+                "last_seen) VALUES (1, '1', 'Engineer', 'u', 'greenhouse', '2026-01-01', '2026-01-01')")
+    raw.execute("INSERT INTO matches(posting_id, score, rationale, scored_at, created_at, updated_at) "
+                "VALUES (1, 71, 'a', '2026-01-02', '2026-01-01', '2026-01-01')")
+    raw.commit()
+    raw.close()
+    db.init(path)
+    db.init(path)   # and starting again is a no-op
+    with db.session(path) as conn:
+        m = repo.list_matches(conn)[0]
+        assert (m["score"], m["score_basis"]) == (71, None), "old scores survive, unfingerprinted"
+        repo.set_score(conn, m["id"], 80, "b", "m", "abc")
+        assert repo.get_match(conn, m["id"])["score_basis"] == "abc"
 
 
 # ----------------------------------------------------------------- digest ---

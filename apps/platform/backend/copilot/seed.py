@@ -31,6 +31,10 @@ DEFAULT_SEARCH = {
                     "filing rather than an open role should score low."),
 }
 
+MAX_OPEN_AT_ONCE = 30     # a typo in the setting must not open the whole queue
+MAX_TYPE_DELAY_MS = 500   # slower than this and one form takes minutes to type
+MAX_FIELD_PAUSE_MS = 5000
+
 DEFAULT_APP = {
     "fetch_hour": 7,                 # local time, daily
     "fetch_minute": 30,
@@ -42,6 +46,9 @@ DEFAULT_APP = {
     "char_cap_message": 800,         # first-degree message
     "char_cap_connection_note": 300, # second-degree connection request note
     "daily_apply_cap": 0,            # 0 = no cap
+    "open_at_once": 10,              # forms the worker opens together, as one batch
+    "type_delay_ms": 80,             # the worker types at this pace; 0 = each field at once
+    "field_pause_ms": 400,           # and waits this long after each field it fills
     "bank_match": 0.78,              # similarity needed to reuse a saved answer
     "bank_confident": 0.90,          # below this a reused answer is flagged
 }
@@ -79,6 +86,8 @@ def seed_defaults(conn) -> None:
             repo.set_config(conn, "profile", key, value)
     if conn.execute("SELECT COUNT(*) FROM companies").fetchone()[0] == 0:
         sync_companies(conn)
+    from . import answers            # here, not at the top: answers is imported lazily
+    answers.purge_verification(conn)
 
 
 def app_settings(conn) -> dict:

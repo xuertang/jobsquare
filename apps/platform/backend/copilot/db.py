@@ -32,10 +32,24 @@ def connect(path: Path | str | None = None) -> sqlite3.Connection:
     return conn
 
 
+# Columns added after the first release. schema.sql creates them on a new
+# database; an existing one gets them here, at startup.
+ADDED_COLUMNS = (
+    ("matches", "score_basis", "TEXT"),
+    ("matches", "note", "TEXT NOT NULL DEFAULT ''"),
+    ("postings", "dup_of", "INTEGER"),
+    ("matches", "resume_id", "INTEGER"),
+)
+
+
 def init(path: Path | str | None = None) -> None:
     conn = connect(path)
     try:
         conn.executescript(SCHEMA.read_text())
+        for table, column, ddl in ADDED_COLUMNS:
+            have = {r["name"] for r in conn.execute(f"PRAGMA table_info({table})")}
+            if column not in have:
+                conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {ddl}")
         conn.commit()
     finally:
         conn.close()

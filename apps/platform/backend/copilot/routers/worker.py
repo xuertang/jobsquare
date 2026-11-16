@@ -19,12 +19,19 @@ router = APIRouter(prefix="/worker", tags=["worker"])
 
 @router.post("/claim")
 def claim(request: Request, conn=Depends(get_conn)):
-    """Hand the next approved fill to the worker, or nothing."""
+    """Hand the next approved fill to the worker, or nothing. Either way it
+    learns how many forms to open together: the worker takes that many,
+    then asks for no more until every one of them is submitted or closed."""
     request.app.state.worker_seen = time.time()      # the dashboard shows "worker running"
+    settings = seed.app_settings(conn)
+    batch = {"open_at_once": int(settings["open_at_once"])}
+    # How fast to fill: typed key by key with a pause after each field, or at once.
+    pace = {"key_ms": int(settings["type_delay_ms"]),
+            "field_ms": int(settings["field_pause_ms"])}
     while True:
         task = repo.claim_task(conn, ["fill"])
         if task is None:
-            return {"task": None}
+            return {"task": None, **batch}
         app = repo.get_application(conn, task["payload"].get("application_id") or 0)
         if app is None or app["state"] == "submitted":
             repo.finish_task(conn, task["id"], state="cancelled")
@@ -40,10 +47,20 @@ def claim(request: Request, conn=Depends(get_conn)):
                 "manual_reason": "Not opened: you already applied to this requisition."})
             conn.commit()
             continue
+        # The cap is checked when a fill is queued; a long queue can outlive it.
+        cap = int(seed.app_settings(conn)["daily_apply_cap"])
+        if cap and repo.submitted_on(conn, db.today()) >= cap:
+            repo.finish_task(conn, task["id"], state="cancelled")
+            repo.update_application(conn, app["id"], {
+                "state": "waiting",
+                "manual_reason": f"Not opened: the daily cap of {cap} application(s) "
+                                 "was reached. Launch it again tomorrow."})
+            conn.commit()
+            continue
         repo.update_application(conn, app["id"], {"state": "filling"})
         resume = repo.get_resume(conn, app["resume_id"]) if app["resume_id"] else None
-        return {"task": {
-            "id": task["id"], "application_id": app["id"],
+        return {**batch, "task": {
+            "id": task["id"], "application_id": app["id"], "pace": pace,
             "posting": {"id": posting["id"], "title": posting["title"],
                         "company": posting["company"], "apply_url": posting["apply_url"],
                         "ats_type": posting["ats_type"]},

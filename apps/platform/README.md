@@ -119,10 +119,12 @@ cd apps/platform/backend
 .venv/bin/python -m worker                           # leave it running
 ```
 
-It polls the API for fills you launched from the dashboard. Add
-`--channel chrome` to use your installed Chrome, `--max-tabs N` to change how
-many forms may be open for review at once (default 3). The browser profile is
-kept in `data/browser-profile`, so anything you sign in to stays signed in.
+It polls the API for fills you launched from the dashboard and opens them in
+batches: as many forms together as **Forms open at once** says (Settings,
+Schedule and limits; default 10), then nothing new until every one of them is submitted or
+closed. Add `--channel chrome` to use your installed Chrome, or `--max-tabs N`
+to override the batch size for one run. The browser profile is kept in
+`data/browser-profile`, so anything you sign in to stays signed in.
 
 ### Claude API
 
@@ -165,9 +167,57 @@ Only this part runs on a schedule.
    Descriptions are fetched only for postings that pass.
 4. **Score.** Claude rates fit against your resume and preferences: 0 to 100 and
    a two-line rationale. A posting is scored once; the score is cached on its
-   match row. A per-run cap (Settings) bounds the cost.
+   match row. A per-run cap (Settings) bounds the cost. Nothing is scored until
+   there is a resume (or a work history in the profile) to judge fit against.
 5. **Store and notify.** New matches go in the daily digest through the existing
    notifier in `apps/job-ops/notify.py`. Digest links open the dashboard.
+
+**Rescoring.** Each score records a fingerprint of the resume and preferences it
+was made from. When either changes, Matches shows how many scores are now
+outdated and offers to rescore just those; "Rescore all" redoes every scored
+match. A rescore runs in the background with no cap, keeps each old score until
+its replacement arrives, saves as it goes, and can be stopped. Dismissed,
+closed and already-submitted postings are skipped. Scores made before the
+fingerprint existed count as outdated only if they predate the current resume.
+
+**Several resumes.** A match is judged against one resume: the one whose
+keywords its title or department mentions, or the default when none does. A
+keyword has to be a whole word, or the start of one when it is four letters or
+longer, so "infra" finds Infrastructure but "AI" does not find Retail. A match
+is given its resume the first time it is scored and keeps it, shown as a pill
+on its card. To change it, tick matches on the Matches page and use **Rescore**
+in the selection bar: "Best resume for each" picks by keywords again, or choose
+one resume for all of them. Later rescores keep each match on its resume, and
+approving a match attaches the resume it was scored against. Editing a resume
+outdates only the scores made from it; deleting one hands its matches back to
+the default.
+
+**Duplicates.** Boards list one job several times: once per office, again
+under a new id when it is reposted, sometimes under a second title. Two
+listings at the same company are one job when their descriptions are
+identical, or when the titles match and the descriptions are all but
+identical. A shared title alone is not enough, since "Senior Software
+Engineer" at one company is often several teams. A repeated job shows once in
+New, with its other listings named on the card, is scored once, and can be
+applied to once: approving a second listing is refused, and two already in
+the queue are flagged. Whichever listing you acted on stands for the job, so
+dismissing it dismisses the job.
+
+**Job-ops history.** Settings, Import and export reads
+`apps/job-ops/data/pipeline.md`. An entry ticked off there as applied (a tick
+with "(applied)" or "filled", or a plain tick on an evaluated entry) is on
+record as handled: the same posting, matched by URL or ATS job id, leaves New
+with a note and never comes back on a later fetch. A new posting id with the
+same title at the same company is only flagged, because a repost and a second
+team look alike. Anything already in the apply queue is flagged and left for
+you. Entries closed in job-ops for a low score or as expired are ignored.
+
+**Batch actions.** Tick matches on the New tab (shift-click takes a range,
+"Select all" takes everything shown) to approve them for apply or dismiss them
+in one go; on Snoozed and Dismissed the same ticks move matches back to New.
+Only rows on screen are acted on. Approving in bulk runs the same checks as
+approving one at a time, so a repost of a requisition already in your pipeline
+or a posting that has closed is skipped and listed with its reason.
 
 A board that returns zero postings, or far fewer than last time, is flagged in
 Settings rather than treated as "every role closed". Migrations, truncated
@@ -208,18 +258,106 @@ the confirmation page, takes a screenshot, and records the answers as they
 stood when you pressed submit. Answers you edited or typed are saved to the
 answer bank, so the next form with that question is filled from your own words.
 
+The worker fills at a set pace rather than all at once: short answers are typed
+key by key (**Typing speed**, 80 ms per key by default) with a pause after each
+field (**Pause between fields**, 400 ms), both under Settings, Schedule and
+limits. Set both to 0 to fill each form instantly, as before. Answers longer
+than 200 characters, and anything with a line break, are set in one go, as a
+pasted paragraph would be; a typed line break is the Enter key, and the worker
+never presses a key that could submit. Forms are typed one at a time in the
+order they were opened, and the page refuses a submit while its form is still
+being typed, so leave a form alone until its card says it is filled. Pace is
+all this changes: the browser still tells every site it is automated, so it
+is not a way around CAPTCHAs or security codes.
+
+**Launch all fills** at the top of the queue does this for every waiting
+application at once. Fills are queued best score first and the worker opens
+them a batch at a time (**Forms open at once** in Settings, default 10).
+Submitting or closing a form does not bring up the next one: the next batch
+opens when every form of the current one is submitted, closed or moved to the
+manual queue. A fill launched while forms are open waits for them as well. A
+form that fails to open while a batch is being opened (a closed posting, a
+sign-in wall) is made up for with the next one in the queue. What a card would
+warn you about holds an
+application back here, since nobody reads fifty warnings: a posting you
+already handled in job-ops, and a second listing of a job that is already with
+the worker or in the manual queue. Those are listed with the reason and can
+still be launched one at a time. With a daily cap set, only as many are queued
+as the cap has room for, counting forms already open, and the cap is checked
+again when the worker asks for the next form. **Cancel queued fills** takes
+back the ones the worker has not opened yet and leaves open forms alone.
+
+**Open in my browser** is the other way to apply from the queue. It opens the
+form in the browser you are reading the dashboard in and moves the application
+to the manual queue, where your standard answers are laid out to paste and a
+pasted question gets a saved or drafted answer. Fill the form yourself or with
+an autofill extension, submit, then press **Mark submitted**. Use it when a
+site shows a CAPTCHA in the worker's browser: that browser is driven over a
+debugging connection and says so to the page, which is what those checks react
+to, while your own browser is not. **Fill with worker** sends a manual
+application back to the worker.
+
 Guardrails, in the order they apply:
 
 1. Government ids, passwords and payment fields are never filled.
 2. Consent and acknowledgment boxes are never ticked.
-3. Self-identification questions are filled only from defaults you saved
+3. A verification code a site sends you (Greenhouse's emailed "Security code")
+   is yours to type. It is never filled, never stored with the answers and
+   never saved to the answer bank.
+4. Self-identification questions are filled only from defaults you saved
    explicitly. Blank means "leave it for me".
-4. Factual fields come from the profile store, never from the model.
-5. Choice questions with no profile or answer-bank match stay unfilled.
-6. Claude drafts free text only, and every draft is flagged for review.
-7. A duplicate check on company plus requisition id runs before a form opens.
-8. The worker refuses to click anything that could submit, never presses Enter
+5. Factual fields come from the profile store, never from the model.
+6. Choice questions with no profile or answer-bank match stay unfilled.
+7. Claude drafts free text only, and every draft is flagged for review.
+8. A duplicate check on company plus requisition id runs before a form opens.
+9. The worker refuses to click anything that could submit, never presses Enter
    in a form, and a page-level guard blocks any submit while it is filling.
+
+Greenhouse asks for that emailed code when its spam check scores a session as
+possibly automated; the check watches mouse movement and typing, and the
+employer sets how strict it is. A form the worker filled has neither, so
+expect the code on most Greenhouse postings applied through the worker.
+
+## Tracking applications from Gmail
+
+Settings, Gmail connects a mailbox read-only so that replies to the
+applications recorded here update their status on their own.
+
+- **What it asks Google for.** One scope, `gmail.readonly`. The Copilot can
+  list and read mail and cannot send, delete, label or change anything.
+- **What it reads.** Gmail's own search does the first cut: mail that uses
+  job-application words, outside Promotions, Social and Forums. Of those,
+  only the sender and subject are fetched, and a message is opened only when
+  it names a company you have a submitted application with and arrived after
+  that application existed. Verification-code emails are skipped.
+- **What it does.** Each matched email is labelled confirmation, rejection,
+  interview, assessment, offer or other. A rejection sets the status to
+  rejected, an interview or assessment moves applied to screen, an offer sets
+  offer. Status only moves forward: one you set by hand to something later is
+  not pulled back. An email that names a different role at the same company
+  is left alone, and when you have several applications at a company and the
+  email names none of them, it is recorded as a guess and moves no status.
+- **What it keeps.** For a matched email: sender, subject, a short snippet and
+  the label. Never the body. Mail that matches no application is not stored.
+- **Claude.** With a Claude API key the matched emails (text only, addresses
+  and phone numbers removed) are labelled by Claude, which reads a rejection
+  that opens like a thank-you correctly. The reply is constrained to a label,
+  so text inside an email cannot make it do anything else. Switch it off in
+  the Gmail tab and keyword rules decide; then no email text leaves the server.
+- **Undo.** Every email is listed on its application with a link to open it
+  in Gmail. "Undo status change" takes back what an email did; "Not about
+  this application" removes it for good.
+- **Where the grant lives.** The Google client, the refresh token and the
+  sync cursor are in `data/gmail.json` (mode 600), outside the database: in
+  no export, no database backup and no API response. Disconnect revokes the
+  grant at Google.
+
+Setup is one-time and yours to do, because Google only lets an app read
+Gmail through a client registered to an account: the Gmail tab lists the
+steps and the exact redirect URI. Publish the app in Google Auth Platform,
+Audience; left in testing, Google ends the connection every 7 days. A sync
+runs every 30 minutes and on "Check now". Only applications recorded here are
+tracked; mail about applications made elsewhere is ignored.
 
 ## Configuration
 
@@ -289,8 +427,9 @@ Frontend: `npm run typecheck` and `npm run build` in `frontend/`.
   fetchers through `copilot/scraper.py`. The scraper and its `jobs.db` are
   untouched, and a later move to Postgres is confined to `repo.py` and `db.py`.
 - **Resume variants.** Supported. A variant is picked when its keywords appear
-  in the posting title; otherwise the default is used. You can change it per
-  application.
+  as words in the posting title or department; otherwise the default is used.
+  Scoring and applying use the same variant, and you can change it for chosen
+  matches from the selection bar.
 - **Scoring.** Ranking only: a score and a two-line rationale. No resume tweak
   suggestions.
 - **Recruiter email threads.** Not tracked.

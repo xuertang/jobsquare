@@ -20,8 +20,11 @@ class Api:
         r.raise_for_status()
         return r.json()
 
-    def claim(self) -> dict | None:
-        return self._post("/claim").get("task")
+    def claim(self) -> tuple[dict | None, int | None]:
+        """The next fill, if there is one, and how many forms the dashboard
+        says to open together (None from an API that predates the setting)."""
+        out = self._post("/claim")
+        return out.get("task"), out.get("open_at_once")
 
     def heartbeat(self, task_id: int) -> str:
         return self._post(f"/tasks/{task_id}/heartbeat").get("state", "")

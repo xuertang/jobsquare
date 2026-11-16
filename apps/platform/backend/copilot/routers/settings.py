@@ -7,7 +7,7 @@ from typing import Any
 from fastapi import APIRouter, Body, Depends, File, Form, HTTPException, Request, UploadFile
 from pydantic import BaseModel
 
-from .. import answers, config, db, filters, repo, seed
+from .. import answers, config, db, filters, history, repo, seed
 from ..deps import found, get_conn
 
 router = APIRouter(prefix="/settings", tags=["settings"])
@@ -41,6 +41,15 @@ def put_criteria(request: Request, body: dict = Body(...), conn=Depends(get_conn
                 raise HTTPException(400, f"{key} must be a number")
         if not (0 <= app["fetch_hour"] <= 23 and 0 <= app["fetch_minute"] <= 59):
             raise HTTPException(400, "fetch time is out of range")
+        if not 1 <= app["open_at_once"] <= seed.MAX_OPEN_AT_ONCE:
+            raise HTTPException(400, "forms open at once must be between 1 and "
+                                     f"{seed.MAX_OPEN_AT_ONCE}")
+        if not 0 <= app["type_delay_ms"] <= seed.MAX_TYPE_DELAY_MS:
+            raise HTTPException(400, "typing speed must be between 0 and "
+                                     f"{seed.MAX_TYPE_DELAY_MS} ms per key")
+        if not 0 <= app["field_pause_ms"] <= seed.MAX_FIELD_PAUSE_MS:
+            raise HTTPException(400, "the pause between fields must be between 0 and "
+                                     f"{seed.MAX_FIELD_PAUSE_MS} ms")
         repo.set_config(conn, "criteria", "app", app)
         conn.commit()
         if request.app.state.scheduler:
@@ -290,6 +299,22 @@ def export(conn=Depends(get_conn)):
                                         "shared_context", "notes")}
                      for c in repo.search_contacts(conn, limit=100000)],
     }
+
+
+class PipelineIn(BaseModel):
+    text: str
+
+
+@router.post("/import-pipeline")
+def import_pipeline(body: PipelineIn, conn=Depends(get_conn)):
+    """Read a job-ops pipeline.md: postings ticked off there as applied leave
+    New, so they are not offered again. Safe to repeat."""
+    return history.import_pipeline(conn, body.text)
+
+
+@router.get("/history")
+def history_state(conn=Depends(get_conn)):
+    return {"count": repo.history_count(conn)}
 
 
 @router.post("/import")

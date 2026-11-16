@@ -11,8 +11,8 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
 from . import auth as authlib
-from . import config, db, seed
-from .routers import applications, matches, outreach, settings, system, worker
+from . import config, db, dedupe, seed
+from .routers import applications, mail, matches, outreach, settings, system, worker
 from .routers import auth as auth_router
 from .tasks import Scheduler
 
@@ -31,6 +31,7 @@ def create_app(db_path: Path | str | None = None,
         db.init(app.state.db_path)
         with db.session(app.state.db_path) as conn:
             seed.seed_defaults(conn)
+            dedupe.mark(conn)
         if start_scheduler:
             app.state.scheduler = Scheduler(app.state.db_path)
             app.state.scheduler.start()
@@ -63,7 +64,7 @@ def create_app(db_path: Path | str | None = None,
                        allow_methods=["*"], allow_headers=["*"],
                        allow_credentials=True)
     for router in (auth_router.router, system.router, matches.router, applications.router,
-                   outreach.router, settings.router, worker.router):
+                   outreach.router, settings.router, worker.router, mail.router):
         app.include_router(router, prefix="/api")
 
     @app.get("/api/health")

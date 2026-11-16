@@ -4,7 +4,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import FileResponse
 from pydantic import BaseModel
 
-from .. import apply, config, repo
+from .. import apply, config, history, repo
 from ..deps import found, get_conn
 
 router = APIRouter(tags=["applications"])
@@ -14,6 +14,7 @@ STATUSES = ("applied", "screen", "onsite", "offer", "rejected", "withdrawn")
 def _detail(conn, application_id: int) -> dict:
     app = found(repo.get_application(conn, application_id), "application")
     app["answers"] = repo.list_answers(conn, application_id)
+    app["mail_events"] = repo.mail_events(conn, application_id)
     task = repo.active_task(conn, f"fill:{application_id}")
     app["fill_task"] = {"id": task["id"], "state": task["state"]} if task else None
     return app
@@ -22,7 +23,18 @@ def _detail(conn, application_id: int) -> dict:
 @router.get("/applications")
 def list_applications(scope: str = "queue", conn=Depends(get_conn)):
     apps = repo.list_applications(conn, submitted=(scope == "submitted"))
+    mail = repo.latest_mail_events(conn)
+    past = history.index(conn)
     for a in apps:
+        a["mail"] = mail.get(a["id"])
+        # Applying twice is the thing to catch: say so when this job is in the
+        # history, or is a second listing of one already in the queue.
+        hit = past.lookup(a) if scope != "submitted" else None
+        a["handled_before"] = hit if hit and hit["exact"] else None
+        twin = repo.find_duplicate(conn, repo.get_posting(conn, a["posting_id"])) \
+            if scope != "submitted" else None
+        a["duplicate_of"] = ({"id": twin["id"], "title": twin["title"], "state": twin["state"],
+                              "location": twin["location"]} if twin else None)
         answers = repo.list_answers(conn, a["id"])
         a["answer_count"] = len(answers)
         a["flagged_count"] = sum(1 for x in answers if x["flagged"])
@@ -30,6 +42,19 @@ def list_applications(scope: str = "queue", conn=Depends(get_conn)):
         task = repo.active_task(conn, f"fill:{a['id']}")
         a["fill_task"] = {"id": task["id"], "state": task["state"]} if task else None
     return apps
+
+
+@router.post("/applications/launch-all")
+def launch_all(conn=Depends(get_conn)):
+    """Queue a fill for every waiting application. The worker opens a few at
+    a time; each one skipped comes back with its reason."""
+    return apply.launch_all(conn)
+
+
+@router.post("/applications/cancel-queued")
+def cancel_queued(conn=Depends(get_conn)):
+    """Take back the fills the worker has not opened yet."""
+    return {"cancelled": repo.cancel_queued_fills(conn)}
 
 
 @router.get("/applications/{application_id}")

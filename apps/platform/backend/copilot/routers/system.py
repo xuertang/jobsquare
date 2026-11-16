@@ -4,7 +4,7 @@ import time
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 
-from .. import config, llm, referrals, repo
+from .. import config, llm, referrals, repo, seed
 from ..deps import found, get_conn
 
 router = APIRouter(tags=["system"])
@@ -21,7 +21,8 @@ def status(request: Request, conn=Depends(get_conn)):
         "scheduler": {"enabled": sched is not None,
                       "next_run": sched.next_run() if sched else None},
         # The worker polls every few seconds; quiet for 20s means it is not running.
-        "worker": {"running": time.time() - request.app.state.worker_seen < 20},
+        "worker": {"running": time.time() - request.app.state.worker_seen < 20,
+                   "open_at_once": int(seed.app_settings(conn)["open_at_once"])},
         "counts": {
             "matches": repo.match_counts(conn),
             "queue": len(queue),

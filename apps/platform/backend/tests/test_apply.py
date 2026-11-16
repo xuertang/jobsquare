@@ -276,7 +276,7 @@ def test_fill_review_and_submission_feed_the_bank(conn, profile):
     report = apply.record_fill(conn, app["id"], decisions,
                                {"f0": {"ok": True}, "f4": {"ok": False, "error": "detached"}},
                                {"captcha": True})
-    assert report == {"captcha": True, "unfilled": 4, "fields": 5}
+    assert report == {"captcha": True, "unfilled": 4, "fields": 5, "verification": False}
     assert repo.get_application(conn, app["id"])["state"] == "paused"
     rows = {a["field_key"]: a for a in repo.list_answers(conn, app["id"])}
     assert rows["f0"]["status"] == "filled" and rows["f0"]["source"] == "profile"
@@ -304,6 +304,81 @@ def test_fill_review_and_submission_feed_the_bank(conn, profile):
                        posting={"company": "Initrode", "title": "SWE"}, resume=None)
     assert [(d["value"], d["source"]) for d in again] == [
         ("I want to build payment rails.", "bank"), ("SF", "bank")]
+
+
+# ------------------------------------------------------ verification codes ---
+CODE_SENT = "A verification code was sent to alex@example.com. To finish applying, enter the code."
+
+
+def code_boxes():
+    """Greenhouse's step after submit, as the worker sees it: eight one-character boxes."""
+    return [field("Security code" if i == 0 else CODE_SENT, key=f"text:security-input-{i}")
+            for i in range(8)]
+
+
+@pytest.mark.parametrize("label,key,expected", [
+    ("Security code", "text:security-input-0", True),
+    (CODE_SENT, "text:security-input-3", True),
+    ("Enter the code we sent to your email", "f1", True),
+    ("One-time code", "f2", True),
+    ("", "otp-0", True),
+    ("Zip code", "f3", False),
+    ("Postal Code", "f4", False),
+    ("Employee referral code", "f5", False),
+    ("Do you have experience with code review?", "f6", False),
+    ("How did you hear about us?", "f7", False),
+])
+def test_verification_fields_are_recognised(label, key, expected):
+    assert answers.is_verification(label, key) is expected
+    assert (apply.classify(field(label, key=key))[0] == "verification") is expected
+
+
+def test_a_verification_code_is_never_filled_drafted_stored_or_remembered(conn, profile, fake_llm):
+    fake = fake_llm(parsed=None, text="12345678")
+    app = apply.approve(conn, match_id(conn, add_posting(conn)))
+    # What an earlier version left behind: one digit saved as if it were an answer.
+    stale = [bank_entry("Security code", "1", id=1), bank_entry(CODE_SENT, "7", id=2)]
+
+    decisions = apply.plan([field("First Name", key="f0")] + code_boxes(), profile=profile, bank=stale,
+                           settings=SETTINGS, posting=POSTING, resume=None)
+    boxes = [d for d in decisions if d["key"].startswith("text:security-input")]
+    assert len(boxes) == 8
+    assert {(d["action"], d["category"], d["value"]) for d in boxes} == {("skip", "verification", "")}
+    assert "type it yourself" in boxes[0]["note"]
+    assert fake.calls == [], "no draft is asked of Claude for a code"
+
+    report = apply.record_fill(conn, app["id"], decisions, {"f0": {"ok": True}}, {})
+    assert report["verification"] is True and report["fields"] == 1, "the code boxes are not counted or kept"
+    assert [a["field_key"] for a in repo.list_answers(conn, app["id"])] == ["f0"]
+
+    # The user types the code in the browser: the worker's view of the form carries
+    # the digits, and they still go nowhere.
+    typed = {f"text:security-input-{i}": digit for i, digit in enumerate("48213907")}
+    apply.record_snapshot(conn, app["id"], {"f0": "Alex", **typed})
+    apply.finalize(conn, app["id"])
+    stored = " ".join(a["answer"] for a in repo.list_answers(conn, app["id"]))
+    assert not any(a["field_key"].startswith("text:security") for a in repo.list_answers(conn, app["id"]))
+    assert "4" not in stored and repo.list_bank(conn) == []
+
+
+def test_codes_recorded_by_an_earlier_version_are_cleaned_up(conn, profile):
+    app = apply.approve(conn, match_id(conn, add_posting(conn)))
+    # Rows as they exist in a database from before the fix.
+    repo.add_bank(conn, "Security code", "1", answers.embedder.embed("security code"))
+    repo.add_bank(conn, CODE_SENT, "7", answers.embedder.embed(answers.canonical(CODE_SENT)))
+    keep = repo.add_bank(conn, "Why this role?", "Payment rails.", answers.embedder.embed("why this role"))
+    repo.add_answer(conn, app["id"], {"field_key": "text:security-input-0", "question": "Security code",
+                                      "answer": "4", "source": "manual", "category": "custom",
+                                      "status": "filled", "edited": 1})
+
+    assert answers.lookup(repo.list_bank(conn), "Security code")[0] is None, "stale codes are never matched"
+    assert answers.lookup(repo.list_bank(conn), "Why this role?")[0]["id"] == keep
+    assert answers.save(conn, "Security code", "9") == 0, "and none can be saved again"
+    out = apply.finalize(conn, app["id"])
+    assert out["bank_saved"] == 0
+
+    seed.seed_defaults(conn)                    # runs at every start
+    assert [e["question"] for e in repo.list_bank(conn)] == ["Why this role?"]
 
 
 def test_embedder_keeps_unrelated_questions_apart():

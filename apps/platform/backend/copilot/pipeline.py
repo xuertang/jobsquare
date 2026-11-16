@@ -10,7 +10,7 @@ from urllib.parse import quote
 
 import httpx
 
-from . import db, filters, llm, normalize, repo, scoring, scraper, seed
+from . import config, db, dedupe, filters, history, llm, normalize, repo, scoring, scraper, seed
 
 FETCH_CONCURRENCY = 8
 DESCRIPTION_CONCURRENCY = 6
@@ -207,47 +207,100 @@ def run_fetch(db_path=None, company_ids: list[int] | None = None) -> dict:
         repo.wake_snoozed(conn)
         filtered = refilter(conn)
     descriptions = fill_descriptions(db_path)
+    with db.session(db_path) as conn:
+        # With descriptions in: fold repeat listings together, then drop what
+        # was already handled before this app existed.
+        totals["duplicates"] = dedupe.mark(conn)["duplicates"]
+        totals["handled_before"] = history.reconcile(conn)["dismissed"]
     return {"companies": len(companies), **totals, "filter": filtered,
             "descriptions": descriptions}
 
 
 # ------------------------------------------------------------------ score ---
+SCORE_CHUNK = 40  # results are saved after each chunk, so a long run loses little if it stops
+NO_BACKGROUND = ("no resume on file; add one in Settings so matches are scored "
+                 "against your background")
+
+
 def run_score(db_path=None, limit: int | None = None,
-              match_ids: list[int] | None = None) -> dict:
-    """Score matches that have no score yet, up to the per-run cap."""
+              match_ids: list[int] | None = None, rescore: str | None = None,
+              should_stop=None) -> dict:
+    """Score matches that have no score yet, up to the per-run cap.
+
+    With rescore='outdated' or 'all' it replaces existing scores instead:
+    the ones made from an earlier resume or preferences, or every scored
+    match. rescore='selected' does the same for the matches in `match_ids`,
+    whatever their state. Those runs are asked for by hand, so the cap does
+    not apply, and each old score stays in place until its replacement arrives.
+
+    Each match is scored against its own resume when it has one. A match
+    scored for the first time is given the resume whose keywords its title
+    mentions, if any, and keeps it."""
     if not llm.available():
         return {"scored": 0, "skipped": "no Claude API credentials; matches stay unscored"}
     with db.session(db_path) as conn:
         settings = seed.app_settings(conn)
-        cap = limit or int(settings["max_scores_per_run"])
-        todo = repo.unscored_matches(conn, 10_000)
+        basis = scoring.current_basis(conn)
+        if not basis["has_background"]:
+            return {"scored": 0, "skipped": NO_BACKGROUND}
+        if rescore == "selected":
+            todo = repo.scoring_rows(conn, match_ids or [])
+            cap = limit or len(todo)
+        elif rescore:
+            todo = repo.rescore_candidates(conn, basis["basis"], basis["resume_at"],
+                                           only_outdated=rescore != "all",
+                                           pinned=basis["pinned"])
+            cap = limit or len(todo)
+        else:
+            todo = repo.unscored_matches(conn, 10_000)
+            cap = limit or int(settings["max_scores_per_run"])
         if match_ids is not None:
             todo = [p for p in todo if p["match_id"] in set(match_ids)]
         remaining = max(0, len(todo) - cap)
         todo = todo[:cap]
-        resume = repo.default_resume(conn)
-        ctx = scoring.context(seed.load_profile(conn), seed.search_criteria(conn),
-                              (resume or {}).get("text", ""))
+        if not rescore:
+            resumes = repo.list_resumes(conn)
+            for p in todo:
+                fit = scoring.pick_resume(p, resumes) if p["resume_id"] is None else None
+                if fit:
+                    repo.set_match_resume(conn, p["match_id"], fit["id"])
+                    p["resume_id"] = fit["id"]
     if not todo:
         return {"scored": 0, "remaining": 0}
-    fill_descriptions(db_path, [p["id"] for p in todo if p.get("description") is None])
-    with db.session(db_path) as conn:
-        for p in todo:
-            fresh = repo.get_posting(conn, p["id"])
-            p["description"] = fresh["description"] if fresh else p.get("description")
-    try:
-        results = scoring.score_many(todo, ctx, int(settings["description_chars"]))
-    except llm.LLMUnavailable as e:
-        return {"scored": 0, "error": str(e)}
     scored = failed = 0
-    from . import config
-    with db.session(db_path) as conn:
-        for posting, score, error in results:
-            if score is None:
-                repo.set_score_error(conn, posting["match_id"], error)
+    out: dict = {}
+    for start in range(0, len(todo), SCORE_CHUNK):
+        if should_stop is not None and should_stop():
+            out["stopped"] = True
+            remaining += len(todo) - start
+            break
+        chunk = todo[start:start + SCORE_CHUNK]
+        fill_descriptions(db_path, [p["id"] for p in chunk if p.get("description") is None])
+        with db.session(db_path) as conn:
+            for p in chunk:
+                fresh = repo.get_posting(conn, p["id"])
+                p["description"] = fresh["description"] if fresh else p.get("description")
+        # One group per resume: each has its own cached prompt prefix.
+        groups: dict[str, tuple[dict, list[dict]]] = {}
+        for p in chunk:
+            own = scoring.basis_for(basis, p.get("resume_id"))
+            groups.setdefault(own["basis"], (own, []))[1].append(p)
+        try:
+            results = [(*r, own["basis"]) for own, group in groups.values()
+                       for r in scoring.score_many(group, own["context"],
+                                                   int(settings["description_chars"]))]
+        except llm.LLMUnavailable as e:
+            out["error"] = str(e)
+            remaining += len(todo) - start
+            break
+        with db.session(db_path) as conn:
+            for posting, score, error, fingerprint in results:
+                if score is not None:
+                    repo.set_score(conn, posting["match_id"], score.score, score.rationale,
+                                   config.MODEL, fingerprint)
+                    scored += 1
+                    continue
                 failed += 1
-            else:
-                repo.set_score(conn, posting["match_id"], score.score, score.rationale,
-                               config.MODEL)
-                scored += 1
-    return {"scored": scored, "failed": failed, "remaining": remaining}
+                if not rescore:  # a failed rescore keeps the score it already had
+                    repo.set_score_error(conn, posting["match_id"], error)
+    return {"scored": scored, "failed": failed, "remaining": remaining, **out}
